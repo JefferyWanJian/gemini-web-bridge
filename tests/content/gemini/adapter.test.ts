@@ -11,6 +11,13 @@ import {
 } from '../../../src/content/gemini/human-sim';
 import { GeminiAdapter, GeminiAdapterError } from '../../../src/content/gemini/adapter';
 
+function markImageLoaded(img: HTMLImageElement, width = 1024): void {
+  Object.defineProperties(img, {
+    complete: { value: true, configurable: true },
+    naturalWidth: { value: width, configurable: true }
+  });
+}
+
 describe('Gemini adapter, injector & clean markdown extractor', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -204,6 +211,7 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     const img = doc.createElement('img');
     img.setAttribute('src', 'blob:https://gemini.example/attachment');
     img.setAttribute('data-filename', 'broken.png');
+    markImageLoaded(img);
     content.appendChild(img);
     modelResp.appendChild(content);
     scroller.appendChild(modelResp);
@@ -268,6 +276,7 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     const img = doc.createElement('img');
     img.setAttribute('src', 'blob:https://gemini.google.com/image-only');
     img.setAttribute('data-filename', 'green.png');
+    markImageLoaded(img);
     content.appendChild(img);
     modelResp.appendChild(content);
     scroller.appendChild(modelResp);
@@ -324,6 +333,7 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     const img = doc.createElement('img');
     img.setAttribute('src', 'blob:https://gemini.google.com/hanging');
     img.setAttribute('data-filename', 'slow.png');
+    markImageLoaded(img);
     content.appendChild(img);
     modelResp.appendChild(content);
     scroller.appendChild(modelResp);
@@ -433,6 +443,7 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     const img = doc.createElement('img');
     img.setAttribute('src', 'blob:https://gemini.google.com/new');
     img.setAttribute('data-filename', 'new.png');
+    markImageLoaded(img);
     content.appendChild(img);
     modelResp.appendChild(content);
     scroller.appendChild(modelResp);
@@ -781,6 +792,7 @@ describe('model selection in a verified conversation', () => {
       const image = doc.createElement('img');
       image.src = 'blob:https://gemini.google.com/generated';
       image.dataset.filename = 'result.png';
+      markImageLoaded(image);
       response.append(image, doc.createElement('message-actions'));
       doc.querySelector('infinite-scroller')!.append(response);
     });
@@ -1486,5 +1498,273 @@ describe('inject synchronization, Quill normalization, cleanup & safe diagnostic
     });
     await vi.advanceTimersByTimeAsync(200);
     expect(await retry).toBe('owned leftover recovered');
+  });
+
+  it('recovers when a lightbox overlay hides model-response with aria-hidden="true" instead of reporting CONVERSATION_HISTORY_MISSING', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const main = doc.querySelector('main') as HTMLElement;
+    main.setAttribute('aria-hidden', 'true');
+
+    const overlay = doc.createElement('div');
+    overlay.className = 'cdk-overlay-pane';
+    const previewImg = doc.createElement('img');
+    previewImg.src = 'blob:https://gemini.google.com/preview';
+    const closeBtn = doc.createElement('button');
+    closeBtn.setAttribute('aria-label', '关闭');
+    closeBtn.textContent = 'Close';
+    overlay.append(previewImg, closeBtn);
+    doc.body.append(overlay);
+
+    const onClose = vi.fn(() => {
+      overlay.remove();
+      main.removeAttribute('aria-hidden');
+    });
+    closeBtn.addEventListener('click', onClose);
+
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    sendBtn.addEventListener('click', () => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'recovered from lightbox';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+      doc.querySelector('.ql-editor')!.replaceChildren();
+    });
+
+    const adapter = new GeminiAdapter(doc, () => url);
+    const result = adapter.sendAndStream('after lightbox', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await result).toBe('recovered from lightbox');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports INPUT_NOT_READY with overlay diagnostics (not CONVERSATION_HISTORY_MISSING) when lightbox stays open', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const main = doc.querySelector('main') as HTMLElement;
+    main.setAttribute('aria-hidden', 'true');
+
+    const overlay = doc.createElement('div');
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    const previewImg = doc.createElement('img');
+    previewImg.src = 'blob:https://gemini.google.com/stuck-preview';
+    overlay.append(previewImg);
+    doc.body.append(overlay);
+
+    const escSeen = vi.fn();
+    overlay.addEventListener('keydown', escSeen);
+
+    const adapter = new GeminiAdapter(doc, () => url);
+    const result = adapter.sendAndStream('blocked by lightbox', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    const caught = result.then(() => null, (err: unknown) => err as GeminiAdapterError);
+    await vi.advanceTimersByTimeAsync(11000);
+    const err = await caught;
+
+    expect(escSeen).toHaveBeenCalled();
+    expect(err?.code).toBe('INPUT_NOT_READY');
+    expect(err?.code).not.toBe('CONVERSATION_HISTORY_MISSING');
+    expect(err?.diagnostics).toMatchObject({
+      stage: 'wait_ready',
+      reason: 'overlay_blocking_history',
+      hasOpenOverlay: true,
+      rawAssistantMessageCount: 1,
+      ariaHiddenAssistantCount: 1,
+      assistantMessageCount: 0
+    });
+  });
+
+  it('waits briefly when text stabilizes before img finishes loading at 600ms and extracts attachment once', async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'image/png' : null) },
+      arrayBuffer: async () => png.buffer.slice(0)
+    }));
+
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const onAttachments = vi.fn();
+    const onAttachmentError = vi.fn();
+
+    const promise = adapter.sendAndStream('生成一张猫图', {
+      newChat: false,
+      onDelta: vi.fn(),
+      onAttachments,
+      onAttachmentError,
+      attachmentExtraction: { fetchImpl: fetchMock as never, clickWaitMs: 0 },
+      signal: new AbortController().signal,
+      completionStableMs: 200,
+      throttleMs: 50,
+      mediaReadyPollMs: 300,
+      mediaReadyTimeoutMs: 5000,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '你的图片准备就绪';
+    modelResp.appendChild(content);
+    doc.querySelector('.stop-button')?.remove();
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.appendChild(actions);
+    scroller.appendChild(modelResp);
+
+    // Stabilize text & enter media wait loop
+    await vi.advanceTimersByTimeAsync(350);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 600ms after stabilization, image mounts and finishes loading
+    await vi.advanceTimersByTimeAsync(600);
+    const genImg = doc.createElement('generated-image');
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'blob:https://gemini.google.com/delayed-cat');
+    img.setAttribute('data-filename', 'cat.png');
+    markImageLoaded(img, 1024);
+    genImg.appendChild(img);
+    content.appendChild(genImg);
+
+    await vi.advanceTimersByTimeAsync(400);
+    expect(await promise).toBe('你的图片准备就绪');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onAttachments).toHaveBeenCalledWith([
+      expect.objectContaining({ filename: 'cat.png', mimeType: 'image/png', size: png.length })
+    ]);
+    expect(onAttachmentError).not.toHaveBeenCalled();
+  });
+
+  it('adds zero extra delay for plain-text responses without media cues', async () => {
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    let settled = false;
+    const promise = adapter
+      .sendAndStream('普通纯文本问答', {
+        newChat: false,
+        onDelta: vi.fn(),
+        signal: new AbortController().signal,
+        completionStableMs: 200,
+        throttleMs: 50,
+        mediaReadyTimeoutMs: 9000,
+        humanDelayRange: [10, 10]
+      })
+      .then((t) => {
+        settled = true;
+        return t;
+      });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '这是纯文本回答';
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.append(content, actions);
+    doc.querySelector('infinite-scroller')!.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(settled).toBe(true);
+    expect(await promise).toBe('这是纯文本回答');
+  });
+
+  it('reports sanitized attachmentError when image fetch returns 403', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 403,
+      headers: { get: () => null },
+      arrayBuffer: async () => new ArrayBuffer(0)
+    }));
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const onAttachmentError = vi.fn();
+    const promise = adapter.sendAndStream('403附件测试', {
+      newChat: false,
+      onDelta: vi.fn(),
+      onAttachmentError,
+      attachmentExtraction: { fetchImpl: fetchMock as never, clickWaitMs: 0 },
+      signal: new AbortController().signal,
+      completionStableMs: 100,
+      throttleMs: 50,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '正文保留';
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'https://user:pass@gemini.google.com/denied.png?token=SECRET_TOKEN_XYZ#SECRET_HASH');
+    img.setAttribute('data-filename', 'denied.png');
+    markImageLoaded(img);
+    content.appendChild(img);
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.append(content, actions);
+    doc.querySelector('infinite-scroller')!.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await promise).toBe('正文保留');
+    expect(onAttachmentError).toHaveBeenCalledTimes(1);
+    const errText = String(onAttachmentError.mock.calls[0]?.[0] ?? '');
+    expect(errText).toContain('http_status_403');
+    expect(errText).not.toContain('SECRET_TOKEN_XYZ');
+    expect(errText).not.toContain('SECRET_HASH');
+    expect(errText).not.toContain('user:pass');
   });
 });

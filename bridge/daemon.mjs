@@ -78,6 +78,9 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'authState',
   'hasVisibleErrorBanner',
   'assistantMessageCount',
+  'rawAssistantMessageCount',
+  'ariaHiddenAssistantCount',
+  'hasOpenOverlay',
   'userQueryCount',
   'hasDraft',
   'draftMatches',
@@ -168,6 +171,46 @@ function sanitizeRouteForLog(entry) {
       ? entry.route.name.trim().slice(0, 128)
       : null;
   return { id, accountIndex, taskName };
+}
+
+const SAFE_ATTACHMENT_REASON_RE = /^[a-z0-9_:-]{1,64}$/i;
+
+export function sanitizeAttachmentErrorForLog(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const scrubbed = trimmed
+    .replace(/(?:https?|blob|data):[^\s)]+/gi, '[redacted_url]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:token|cookie|secret|api[_-]?key|password|auth)\s*[:=]\s*[^\s,;)]+/gi, '[redacted]')
+    .replace(/[?#][^\s,;)]*/g, '')
+    .replace(/[^\s/:]+:[^\s/@]+@/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return scrubbed ? scrubbed.slice(0, 200) : null;
+}
+
+function summarizeAttachmentIssues(metas) {
+  const list = Array.isArray(metas) ? metas : [];
+  let storedCount = 0;
+  let rejectedCount = 0;
+  const rejectedReasons = [];
+  for (const meta of list) {
+    if (!meta || typeof meta !== 'object') continue;
+    if (meta.stored === true) {
+      storedCount++;
+    } else if (meta.stored === false || meta.rejected === true) {
+      rejectedCount++;
+      const reason =
+        typeof meta.reason === 'string' && SAFE_ATTACHMENT_REASON_RE.test(meta.reason)
+          ? meta.reason
+          : 'unknown';
+      if (!rejectedReasons.includes(reason) && rejectedReasons.length < 20) {
+        rejectedReasons.push(reason);
+      }
+    }
+  }
+  return { totalCount: list.length, storedCount, rejectedCount, rejectedReasons };
 }
 
 function positiveNumber(value, fallback) {
@@ -288,6 +331,34 @@ export function createBridgeDaemon(options = {}) {
       current.acceptTimer = null;
     }
     if (outcome.ok) {
+      const attachmentSummary = summarizeAttachmentIssues(outcome.attachments);
+      const attachmentError = sanitizeAttachmentErrorForLog(outcome.attachmentError);
+      if (attachmentError || attachmentSummary.rejectedCount > 0) {
+        const record = {
+          ts: new Date().toISOString(),
+          event: 'attachment_warning',
+          requestId: current.requestId,
+          taskId:
+            typeof outcome.taskId === 'string'
+              ? outcome.taskId
+              : typeof current.taskId === 'string'
+                ? current.taskId
+                : null,
+          route: sanitizeRouteForLog(current),
+          attachmentError,
+          attachmentCount: attachmentSummary.totalCount,
+          storedCount: attachmentSummary.storedCount,
+          rejectedCount: attachmentSummary.rejectedCount,
+          ...(attachmentSummary.rejectedReasons.length > 0
+            ? { rejectedReasons: attachmentSummary.rejectedReasons }
+            : {})
+        };
+        try {
+          logger(`[GeminiWebBridge] attachment_warning ${JSON.stringify(record)}`);
+        } catch {
+          // Logging failures must not break request settlement.
+        }
+      }
       current.resolve(outcome);
     } else {
       const err = outcome.error;

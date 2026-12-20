@@ -1,10 +1,21 @@
-import { GEMINI_SELECTORS, isElementVisible, queryAllStrict, queryStrict } from '../../shared/selectors';
+import {
+  GEMINI_SELECTORS,
+  canSafelyDismissOverlay,
+  findModalCloseButton,
+  findOpenModalOverlay,
+  isElementVisible,
+  isHiddenByAriaOnly,
+  queryAllStrict,
+  queryStrict
+} from '../../shared/selectors';
 import { BridgeErrorCode, LIMITS } from '../../shared/types';
 import { AttachmentPayload } from '../../shared/attachments';
 import {
   AttachmentExtractionOptions,
-  extractAttachmentsFromResponse,
+  extractAttachmentsDetailed,
   getAssistantResponseRoots,
+  hasPendingMediaInResponse,
+  inspectAssistantResponseRoots,
   resolveAssistantResponseRoot
 } from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
@@ -47,6 +58,8 @@ export interface SendAndStreamOptions {
   onAttachmentError?: (message: string) => void;
   attachmentExtraction?: AttachmentExtractionOptions;
   attachmentTimeoutMs?: number;
+  mediaReadyTimeoutMs?: number;
+  mediaReadyPollMs?: number;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -70,6 +83,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+function sanitizeRuntimeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/(?:https?|blob|data):[^\s)]+/gi, '[redacted_url]')
+    .replace(/[?#][^\s]*/g, '')
+    .replace(/[^\s/:]+:[^\s/@]+@/g, '')
+    .slice(0, 200);
 }
 
 export class GeminiAdapter {
@@ -229,6 +251,9 @@ export class GeminiAdapter {
     authState: string;
     hasVisibleErrorBanner: boolean;
     assistantMessageCount: number;
+    rawAssistantMessageCount: number;
+    ariaHiddenAssistantCount: number;
+    hasOpenOverlay: boolean;
     userQueryCount: number;
     hasDraft: boolean | null;
     draftMatches: boolean | null;
@@ -248,7 +273,11 @@ export class GeminiAdapter {
     const authState = detectAuthAndErrorState(this.doc, rawUrl);
     const hasVisibleErrorBanner =
       queryStrict(this.doc, GEMINI_SELECTORS.errorBanner, { requireVisible: true }) !== null;
-    const assistantMessageCount = this.getAssistantMessages().length;
+    const rootDiag = inspectAssistantResponseRoots(this.doc);
+    const assistantMessageCount = rootDiag.visibleRoots.length;
+    const rawAssistantMessageCount = rootDiag.rawCount;
+    const ariaHiddenAssistantCount = rootDiag.ariaHiddenCount;
+    const hasOpenOverlay = rootDiag.hasOpenOverlay;
     const userQueryCount = this.doc.querySelectorAll('user-query').length;
     const rawDraft = input ? readInputText(input) : null;
     const hasDraft = rawDraft === null ? null : rawDraft.length > 0;
@@ -268,6 +297,9 @@ export class GeminiAdapter {
       authState,
       hasVisibleErrorBanner,
       assistantMessageCount,
+      rawAssistantMessageCount,
+      ariaHiddenAssistantCount,
+      hasOpenOverlay,
       userQueryCount,
       ...(hasDraft !== null ? { hasDraft } : {}),
       ...(draftMatches !== null ? { draftMatches } : {})
@@ -282,11 +314,106 @@ export class GeminiAdapter {
       authState,
       hasVisibleErrorBanner,
       assistantMessageCount,
+      rawAssistantMessageCount,
+      ariaHiddenAssistantCount,
+      hasOpenOverlay,
       userQueryCount,
       hasDraft,
       draftMatches,
       diagnostics
     };
+  }
+
+  private tryDismissBlockingOverlay(preferEscape = false): boolean {
+    const authState = detectAuthAndErrorState(this.doc, this.getUrl());
+    if (authState === 'BLOCKED' || authState === 'UNAUTHENTICATED') {
+      return false;
+    }
+    const overlay = findOpenModalOverlay(this.doc);
+    if (!overlay || !canSafelyDismissOverlay(overlay)) {
+      return false;
+    }
+    if (!preferEscape) {
+      const closeBtn = findModalCloseButton(overlay);
+      if (closeBtn) {
+        reliableClick(closeBtn);
+        return true;
+      }
+    }
+    const view = this.doc.defaultView;
+    const KeyEventCtor = view?.KeyboardEvent ?? KeyboardEvent;
+    const escEvent = new KeyEventCtor('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+      keyCode: 27,
+      which: 27,
+      bubbles: true,
+      cancelable: true
+    });
+    overlay.dispatchEvent(escEvent);
+    if (findOpenModalOverlay(this.doc) === overlay) {
+      this.doc.dispatchEvent(
+        new KeyEventCtor('keydown', {
+          key: 'Escape',
+          code: 'Escape',
+          keyCode: 27,
+          which: 27,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    }
+    return true;
+  }
+
+  private async ensureOverlayClearedForNode(target: Element, signal: AbortSignal): Promise<void> {
+    if (!isHiddenByAriaOnly(target) || !findOpenModalOverlay(this.doc)) {
+      return;
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const dismissed = this.tryDismissBlockingOverlay(attempt > 0);
+      if (!dismissed) return;
+      await sleep(150, signal);
+      if (!isHiddenByAriaOnly(target) || !findOpenModalOverlay(this.doc)) {
+        return;
+      }
+    }
+  }
+
+  private async waitForMediaReadyIfNeeded(
+    initialRoot: HTMLElement,
+    opts: SendAndStreamOptions
+  ): Promise<HTMLElement> {
+    let currentRoot = initialRoot;
+    await this.ensureOverlayClearedForNode(currentRoot, opts.signal);
+    if (!hasPendingMediaInResponse(currentRoot)) {
+      return currentRoot;
+    }
+    const timeoutMs = opts.mediaReadyTimeoutMs ?? LIMITS.MEDIA_READY_TIMEOUT_MS;
+    if (timeoutMs <= 0) {
+      return currentRoot;
+    }
+    const pollMs = Math.max(50, opts.mediaReadyPollMs ?? LIMITS.MEDIA_READY_POLL_MS);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (opts.signal.aborted) {
+        throw new GeminiAdapterError('CANCELLED', '任务已取消');
+      }
+      const remaining = deadline - Date.now();
+      await sleep(Math.min(pollMs, Math.max(1, remaining)), opts.signal);
+      if (!currentRoot.isConnected) {
+        const msgs = this.getAssistantMessages();
+        const latest = msgs[msgs.length - 1];
+        if (latest) {
+          currentRoot = resolveAssistantResponseRoot(latest);
+        }
+      }
+      await this.ensureOverlayClearedForNode(currentRoot, opts.signal);
+      if (!hasPendingMediaInResponse(currentRoot)) {
+        return currentRoot;
+      }
+    }
+    return currentRoot;
   }
 
   private createRouteReadinessError(
@@ -321,6 +448,19 @@ export class GeminiAdapter {
     }
     if (snap.hasStopButton) {
       return make('PAGE_BUSY', 'stop_button_visible', 'Gemini 页面仍在生成中（Stop 按钮可见），已阻止发送');
+    }
+    if (
+      snap.rawAssistantMessageCount > 0 &&
+      (snap.assistantMessageCount === 0 || snap.inputCount === 0) &&
+      (snap.hasOpenOverlay || snap.ariaHiddenAssistantCount > 0)
+    ) {
+      return make(
+        'INPUT_NOT_READY',
+        snap.hasOpenOverlay ? 'overlay_blocking_history' : 'history_aria_hidden',
+        snap.hasOpenOverlay
+          ? 'Gemini 页面存在未关闭的弹窗或灯箱遮挡了历史消息，请关闭后重试'
+          : 'Gemini 历史消息容器被 aria-hidden 遮挡，无法确认对话状态'
+      );
     }
     if (snap.inputCount === 0) {
       return make('INPUT_NOT_READY', 'input_missing', 'Gemini 输入框未出现或不可见');
@@ -514,7 +654,20 @@ export class GeminiAdapter {
     if (route) {
       const waitStartedAt = Date.now();
       const deadline = waitStartedAt + 10000;
+      let overlayDismissAttempts = 0;
       while (!readyInput('wait_ready')) {
+        if (overlayDismissAttempts < 2) {
+          const rootDiag = inspectAssistantResponseRoots(this.doc);
+          if (
+            rootDiag.hasOpenOverlay &&
+            rootDiag.rawCount > 0 &&
+            (rootDiag.visibleRoots.length === 0 || rootDiag.ariaHiddenCount > 0)
+          ) {
+            if (this.tryDismissBlockingOverlay(overlayDismissAttempts > 0)) {
+              overlayDismissAttempts++;
+            }
+          }
+        }
         if (Date.now() >= deadline) {
           throw this.createRouteReadinessError(route, 'wait_ready', undefined, prompt, {
             elapsedMs: Date.now() - waitStartedAt
@@ -1024,31 +1177,47 @@ export class GeminiAdapter {
             return;
           }
           const responseRoot = resolveAssistantResponseRoot(latest);
-          const attachmentTimer = setTimeout(() => {
-            if (attachmentSettled) return;
-            attachmentSettled = true;
-            reportAttachmentError(`附件提取超时（${attachmentTimeoutMs}ms），已保留文本回复`);
-            finish([]);
-          }, attachmentTimeoutMs);
-          void extractAttachmentsFromResponse(responseRoot, {
-            ...opts.attachmentExtraction,
-            responseIndex: msgs.length - 1
-          })
-            .then((attachments) => {
+          const responseIndex = msgs.length - 1;
+          void (async () => {
+            let targetRoot = responseRoot;
+            try {
+              targetRoot = await this.waitForMediaReadyIfNeeded(responseRoot, opts);
+            } catch (err) {
+              if (err instanceof GeminiAdapterError && err.code === 'CANCELLED') {
+                reject(err);
+                return;
+              }
+            }
+            if (opts.signal.aborted) {
+              reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
+              return;
+            }
+            const attachmentTimer = setTimeout(() => {
               if (attachmentSettled) return;
               attachmentSettled = true;
-              clearTimeout(attachmentTimer);
-              finish(attachments);
-            })
-            .catch((err) => {
-              if (attachmentSettled) return;
-              attachmentSettled = true;
-              clearTimeout(attachmentTimer);
-              reportAttachmentError(
-                `附件提取失败：${err instanceof Error ? err.message : String(err)}`
-              );
+              reportAttachmentError(`附件提取超时（${attachmentTimeoutMs}ms），已保留文本回复`);
               finish([]);
-            });
+            }, attachmentTimeoutMs);
+            try {
+              const extracted = await extractAttachmentsDetailed(targetRoot, {
+                ...opts.attachmentExtraction,
+                responseIndex
+              });
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              if (extracted.attachmentError) {
+                reportAttachmentError(extracted.attachmentError);
+              }
+              finish(extracted.attachments);
+            } catch (err) {
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              reportAttachmentError(`附件提取失败：${sanitizeRuntimeErrorMessage(err)}`);
+              finish([]);
+            }
+          })();
         }
       };
 

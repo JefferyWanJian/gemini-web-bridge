@@ -368,4 +368,82 @@ describe('Gemini assistant response attachment extractor', () => {
     );
     expect(attachments).toEqual([]);
   });
+
+  it('reports sanitized failure reasons for 403, network error, disallowed_mime, hidden_aria, no_src, and zero_bytes without leaking secrets', async () => {
+    const doc = parse(`
+      <main>
+        <model-response>
+          <message-content>
+            <img id="img-403" src="https://user:pass@gemini.google.com/a.png?token=SECRET_TOKEN_XYZ#SECRET_HASH" data-filename="a.png">
+            <img id="img-net" src="https://gemini.google.com/net.png?token=SECRET_TOKEN_XYZ" data-filename="net.png">
+            <img id="img-mime" src="https://gemini.google.com/bad-media?token=SECRET_TOKEN_XYZ" data-mime="video/mp4">
+            <img id="img-zero" src="https://gemini.google.com/zero.png?token=SECRET_TOKEN_XYZ" data-filename="zero.png">
+            <img id="img-nosrc" data-filename="empty.png">
+            <div aria-hidden="true">
+              <generated-image>
+                <img id="img-hidden" src="https://gemini.google.com/hidden.png?token=SECRET_TOKEN_XYZ" data-filename="hidden.png">
+              </generated-image>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `);
+    for (const id of ['img-403', 'img-net', 'img-mime', 'img-zero']) {
+      const el = doc.querySelector(`#${id}`)!;
+      Object.defineProperties(el, {
+        complete: { value: true, configurable: true },
+        naturalWidth: { value: 512, configurable: true }
+      });
+    }
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes('/a.png')) {
+        return {
+          ok: false,
+          status: 403,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0)
+        };
+      }
+      if (url.includes('/net.png')) {
+        throw new TypeError(`Failed to fetch ${url}`);
+      }
+      if (url.includes('/bad-media')) {
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+          arrayBuffer: async () => bytes.buffer.slice(0)
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'image/png' : null) },
+        arrayBuffer: async () => new ArrayBuffer(0)
+      };
+    }) as unknown as AttachmentFetchFn;
+
+    const { extractAttachmentsDetailed } = await import('../../../src/content/gemini/attachments');
+    const result = await extractAttachmentsDetailed(doc.querySelector('model-response')!, {
+      fetchImpl,
+      clickWaitMs: 0
+    });
+
+    expect(result.attachments).toEqual([]);
+    const reasons = result.failures.map((f) => f.reason);
+    expect(reasons).toContain('http_status_403');
+    expect(reasons).toContain('cors_or_network');
+    expect(reasons).toContain('disallowed_mime');
+    expect(reasons).toContain('zero_bytes');
+    expect(reasons).toContain('no_src');
+    expect(reasons).toContain('hidden_aria');
+    expect(result.attachmentError).toBeTruthy();
+    expect(result.attachmentError).toContain('附件提取失败');
+
+    const serialized = JSON.stringify(result);
+    for (const secret of ['SECRET_TOKEN_XYZ', 'SECRET_HASH', 'user:pass', 'token=']) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
 });

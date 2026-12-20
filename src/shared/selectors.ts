@@ -165,6 +165,120 @@ export function isElementVisible(el: Element): boolean {
   return true;
 }
 
+export function isPhysicallyHidden(el: Element): boolean {
+  if (el.closest('[hidden]')) {
+    return true;
+  }
+  if (!(el instanceof HTMLElement)) {
+    return false;
+  }
+  const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+  if (style) {
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return true;
+    }
+  }
+  let cursor: HTMLElement | null = el;
+  while (cursor) {
+    if (cursor.hidden || cursor.style?.display === 'none' || cursor.style?.visibility === 'hidden') {
+      return true;
+    }
+    cursor = cursor.parentElement;
+  }
+  return false;
+}
+
+export function hasAriaHiddenAncestor(el: Element): boolean {
+  return el.parentElement?.closest('[aria-hidden="true"]') !== null && el.parentElement !== null;
+}
+
+export function isHiddenByAriaOnly(el: Element): boolean {
+  return el.closest('[aria-hidden="true"]') !== null && !isPhysicallyHidden(el);
+}
+
+const CHAT_CONTENT_ANCESTOR_SELECTOR = 'model-response, user-query, input-area-v2, input-area';
+const EXPLICIT_MODAL_OVERLAY_SELECTOR = [
+  '[aria-modal="true"]',
+  '[role="dialog"]',
+  'mat-dialog-container',
+  'image-viewer',
+  'generated-image-viewer',
+  'fullscreen-image-viewer'
+].join(', ');
+const NON_MODAL_OVERLAY_SELECTOR = '[role="menu"], [role="listbox"], [role="tooltip"], snack-bar-container';
+const OVERLAY_LIGHTBOX_HINT_SELECTOR = [
+  'img',
+  '[role="dialog"]',
+  '[aria-modal="true"]',
+  'image-viewer',
+  'generated-image-viewer',
+  'fullscreen-image-viewer',
+  '[class*="lightbox" i]',
+  '[class*="image-viewer" i]',
+  '[data-test-id*="lightbox" i]',
+  '[data-test-id*="image-viewer" i]'
+].join(', ');
+const OVERLAY_CLOSE_BUTTON_SELECTOR = [
+  'button[aria-label="Close" i]',
+  'button[aria-label="关闭"]',
+  'button[aria-label*="Close" i]',
+  'button[aria-label*="关闭"]',
+  'button[aria-label*="退出全屏"]',
+  'button[aria-label*="Exit full screen" i]',
+  'button[aria-label*="Exit fullscreen" i]',
+  'button[data-test-id*="close" i]',
+  'button.close-button'
+].join(', ');
+const OVERLAY_BLOCKED_TEXT_RE =
+  /(?:captcha|recaptcha|unusual traffic|verify you are human|人机验证|异常流量)/i;
+
+function isCandidateModalElement(el: Element): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.closest(CHAT_CONTENT_ANCESTOR_SELECTOR)) return false;
+  if (!isElementVisible(el)) return false;
+  if (hasAriaHiddenAncestor(el)) return false;
+  if (el.matches(NON_MODAL_OVERLAY_SELECTOR)) return false;
+  return true;
+}
+
+export function findOpenModalOverlay(doc: Document): HTMLElement | null {
+  const explicit = Array.from(doc.querySelectorAll(EXPLICIT_MODAL_OVERLAY_SELECTOR));
+  for (const el of explicit) {
+    if (isCandidateModalElement(el)) {
+      return el;
+    }
+  }
+
+  const panes = Array.from(doc.querySelectorAll('.cdk-overlay-pane'));
+  for (const pane of panes) {
+    if (!isCandidateModalElement(pane)) continue;
+    if (pane.querySelector(NON_MODAL_OVERLAY_SELECTOR)) continue;
+    if (
+      pane.querySelector(OVERLAY_LIGHTBOX_HINT_SELECTOR) ||
+      pane.querySelector(OVERLAY_CLOSE_BUTTON_SELECTOR)
+    ) {
+      return pane;
+    }
+  }
+
+  return null;
+}
+
+export function findModalCloseButton(overlay: Element): HTMLElement | null {
+  const buttons = Array.from(overlay.querySelectorAll<HTMLElement>(OVERLAY_CLOSE_BUTTON_SELECTOR));
+  for (const btn of buttons) {
+    if (!isElementVisible(btn)) continue;
+    if (btn.matches(':disabled, [aria-disabled="true"]')) continue;
+    return btn;
+  }
+  return null;
+}
+
+export function canSafelyDismissOverlay(overlay: Element): boolean {
+  const sample = (overlay.textContent ?? '').slice(0, 2000);
+  return !OVERLAY_BLOCKED_TEXT_RE.test(sample);
+}
+
 export function queryStrict<T extends Element = HTMLElement>(
   root: ParentNode,
   def: SelectorPair,

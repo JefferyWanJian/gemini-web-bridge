@@ -9,7 +9,13 @@ import {
   sanitizeFilename,
   uint8ArrayToBase64
 } from '../../shared/attachments';
-import { GEMINI_SELECTORS, isElementVisible, queryAllStrict } from '../../shared/selectors';
+import {
+  GEMINI_SELECTORS,
+  findOpenModalOverlay,
+  isElementVisible,
+  isHiddenByAriaOnly,
+  queryAllStrict
+} from '../../shared/selectors';
 
 export interface AttachmentFetchHeaders {
   get(name: string): string | null;
@@ -29,6 +35,43 @@ export type AttachmentFetchFn = (
   init?: { credentials?: RequestCredentials }
 ) => Promise<AttachmentFetchResponse>;
 
+export type AttachmentFailureReason =
+  | 'hidden_aria'
+  | 'no_src'
+  | 'img_incomplete'
+  | 'zero_dimensions'
+  | 'invalid_data_url'
+  | 'fetch_timeout'
+  | 'cors_or_network'
+  | 'fetch_error'
+  | `http_status_${number}`
+  | 'zero_bytes'
+  | 'disallowed_mime'
+  | 'disallowed_extension'
+  | 'executable_magic'
+  | 'click_capture_failed'
+  | 'over_total_limit'
+  | 'over_count_limit';
+
+export interface AttachmentCandidateFailure {
+  source: 'image' | 'link' | 'button' | 'canvas';
+  reason: AttachmentFailureReason;
+  status?: number;
+}
+
+export interface AttachmentExtractionResult {
+  attachments: AttachmentPayload[];
+  failures: AttachmentCandidateFailure[];
+  attachmentError?: string;
+}
+
+export interface AssistantRootDiagnostics {
+  visibleRoots: HTMLElement[];
+  rawCount: number;
+  ariaHiddenCount: number;
+  hasOpenOverlay: boolean;
+}
+
 export interface AttachmentExtractionOptions {
   maxFileBytes?: number;
   maxCount?: number;
@@ -41,6 +84,8 @@ export interface AttachmentExtractionOptions {
   captureDownloads?: boolean;
   clickWaitMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
+  onFailure?: (failure: AttachmentCandidateFailure) => void;
+  onError?: (message: string) => void;
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
@@ -59,6 +104,10 @@ interface FetchedResource {
   size: number;
 }
 
+type FetchResourceResult =
+  | { ok: true; resource: FetchedResource }
+  | { ok: false; reason: AttachmentFailureReason; status?: number };
+
 type Candidate =
   | {
       type: 'url';
@@ -67,6 +116,8 @@ type Candidate =
       filename?: string;
       mimeHint?: string;
       kindHint?: 'image' | 'file';
+      sourceType: 'image' | 'link' | 'button';
+      domState?: 'img_incomplete' | 'zero_dimensions';
       clickTarget?: Element;
     }
   | {
@@ -79,6 +130,10 @@ type Candidate =
 
 const DOWNLOAD_RE = /(?:download|下载|导出|export|另存为|save\s+as)/i;
 const ICON_RE = /(?:avatar|logo|icon|favicon|emoji|spinner|badge)/i;
+const GENERATED_IMAGE_CONTAINER_SELECTOR =
+  'generated-image, [data-test-id*="generated-image" i], .image-generation-placeholder, .generated-image-container';
+const MEDIA_PLACEHOLDER_TEXT_RE =
+  /(?:准备就绪|正在生成(?:图片|图像)?|图片.*(?:生成|加载)|已生成(?:图片|图像)|\b(?:generating|generated)\b|\bcreating\s+(?:your\s+|an?\s+)?image\b|\bimage\s+(?:is\s+)?(?:ready|loading)\b)/i;
 const DOWNLOAD_FILENAME_RE =
   /([^\s"'<>|/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|txt|text|md|markdown|json|csv|tsv|xml|ya?ml|html?|css|js|mjs|cjs|tsx?|jsx|py|java|c|cc|cpp|h|hpp|cs|go|rs|rb|php|sql|log|ini|toml|conf|png|jpe?g|gif|webp|bmp|avif|ico|tiff?|svg))/i;
 
@@ -195,43 +250,113 @@ function findRelatedUrl(element: Element, root: Element): string | undefined {
   return undefined;
 }
 
-function scanImages(root: Element): Candidate[] {
+function isDecorativeImage(img: Element): boolean {
+  const src = img.getAttribute('src') ?? '';
+  if (/^data:image\/svg\+xml/i.test(src)) return true;
+  const hintText = `${img.getAttribute('alt') ?? ''} ${img.getAttribute('class') ?? ''} ${img.id ?? ''}`;
+  if (ICON_RE.test(hintText) && !img.getAttribute('data-filename') && !img.closest('generated-image')) {
+    return true;
+  }
+  const width = Number.parseInt(img.getAttribute('width') ?? '', 10);
+  const height = Number.parseInt(img.getAttribute('height') ?? '', 10);
+  if (Number.isFinite(width) && width > 0 && width <= 24) return true;
+  if (Number.isFinite(height) && height > 0 && height <= 24) return true;
+  return false;
+}
+
+function getImageDomState(img: Element): 'ready' | 'img_incomplete' | 'zero_dimensions' {
+  const htmlImg = img as HTMLImageElement;
+  if (!htmlImg.complete) return 'img_incomplete';
+  if (!(typeof htmlImg.naturalWidth === 'number' && htmlImg.naturalWidth > 0)) {
+    return 'zero_dimensions';
+  }
+  return 'ready';
+}
+
+export function hasPendingMediaInResponse(responseRoot: Element): boolean {
+  if (!responseRoot || responseRoot.nodeType !== 1) return false;
+  if (isInsideUserArea(responseRoot)) return false;
+
+  let readyImageCount = 0;
+  let pendingImageCount = 0;
+
+  responseRoot.querySelectorAll('img').forEach((img) => {
+    if (isInsideUserArea(img) || isInsideChrome(img)) return;
+    if (isDecorativeImage(img)) return;
+    if (isHidden(img)) return;
+    const src = (img.getAttribute('src') ?? '').trim();
+    if (!src) {
+      pendingImageCount++;
+      return;
+    }
+    const state = getImageDomState(img);
+    if (state === 'ready') {
+      readyImageCount++;
+    } else {
+      pendingImageCount++;
+    }
+  });
+
+  if (pendingImageCount > 0) return true;
+  if (readyImageCount > 0) return false;
+
+  if (responseRoot.querySelector(GENERATED_IMAGE_CONTAINER_SELECTOR)) {
+    return true;
+  }
+
+  const text = (responseRoot.textContent ?? '').trim();
+  if (text && MEDIA_PLACEHOLDER_TEXT_RE.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+function scanImages(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
   const out: Candidate[] = [];
   root.querySelectorAll('img').forEach((img) => {
-    if (isInsideUserArea(img) || isInsideChrome(img) || isHidden(img)) return;
-    const src = img.getAttribute('src') ?? '';
-    if (!src) return;
-    if (/^data:image\/svg\+xml/i.test(src)) return;
-    const hintText = `${img.getAttribute('alt') ?? ''} ${img.getAttribute('class') ?? ''} ${img.id ?? ''}`;
-    if (ICON_RE.test(hintText) && !img.getAttribute('data-filename')) return;
-    const width = Number.parseInt(img.getAttribute('width') ?? '', 10);
-    const height = Number.parseInt(img.getAttribute('height') ?? '', 10);
-    if (Number.isFinite(width) && width > 0 && width <= 24) return;
-    if (Number.isFinite(height) && height > 0 && height <= 24) return;
+    if (isInsideUserArea(img) || isInsideChrome(img)) return;
+    if (isDecorativeImage(img)) return;
+    if (isHidden(img)) {
+      if (isHiddenByAriaOnly(img)) {
+        failures.push({ source: 'image', reason: 'hidden_aria' });
+      }
+      return;
+    }
+    const src = (img.getAttribute('src') ?? '').trim();
+    if (!src) {
+      failures.push({ source: 'image', reason: 'no_src' });
+      return;
+    }
 
     const url = resolveUrl(src, img.ownerDocument);
-    if (!url) return;
+    if (!url) {
+      failures.push({ source: 'image', reason: 'no_src' });
+      return;
+    }
     const dataMime = /^data:([^;,]+)/i.exec(src)?.[1];
     const mimeHint = normalizeMime(img.getAttribute('data-mime') || dataMime || '');
     const explicitName = readAttr(img, ['data-filename', 'download']);
     const alt = (img.getAttribute('alt') ?? '').trim();
     const altName = getExtension(alt) ? alt : '';
+    const domState = getImageDomState(img);
     out.push({
       type: 'url',
       element: img,
       url,
       filename: explicitName || altName || urlPathBasename(url) || undefined,
       mimeHint,
-      kindHint: 'image'
+      kindHint: 'image',
+      sourceType: 'image',
+      domState: domState === 'ready' ? undefined : domState
     });
   });
   return out;
 }
 
-function scanLinks(root: Element): Candidate[] {
+function scanLinks(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
   const out: Candidate[] = [];
   root.querySelectorAll('a[href]').forEach((a) => {
-    if (isInsideUserArea(a) || isHidden(a)) return;
+    if (isInsideUserArea(a)) return;
     const hrefRaw = (a.getAttribute('href') ?? '').trim();
     if (!hrefRaw || /^(?:javascript:|#|mailto:)/i.test(hrefRaw)) return;
     const url = resolveUrl(hrefRaw, a.ownerDocument);
@@ -264,6 +389,13 @@ function scanLinks(root: Element): Candidate[] {
       hasDownloadAttr || allowedByExt || isBlobOrData || (labelDownload && Boolean(labelName));
     if (!downloadish) return;
 
+    if (isHidden(a)) {
+      if (isHiddenByAriaOnly(a)) {
+        failures.push({ source: 'link', reason: 'hidden_aria' });
+      }
+      return;
+    }
+
     // A plain blob/image link without download semantics is still only treated
     // as a file if it carries an allowed extension or an explicit download cue.
     const mimeHint = normalizeMime(a.getAttribute('data-mime') || mimeForFilename(filename ?? ''));
@@ -273,7 +405,8 @@ function scanLinks(root: Element): Candidate[] {
       url,
       filename,
       mimeHint,
-      kindHint: 'file'
+      kindHint: 'file',
+      sourceType: 'link'
     });
   });
   return out;
@@ -285,11 +418,11 @@ function isAllowedCandidateExtension(ext: string): boolean {
   return probe.allowed;
 }
 
-function scanButtons(root: Element): Candidate[] {
+function scanButtons(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
   const out: Candidate[] = [];
   const selector = 'button, [role="button"], download-button, [data-download-url]';
   root.querySelectorAll(selector).forEach((btn) => {
-    if (isInsideUserArea(btn) || isHidden(btn)) return;
+    if (isInsideUserArea(btn)) return;
     const label = [
       btn.getAttribute('aria-label'),
       btn.getAttribute('title'),
@@ -306,6 +439,12 @@ function scanButtons(root: Element): Candidate[] {
     const strongDownload =
       /(?:download|下载|另存为|save\s+as)/i.test(label) || Boolean(extractedName);
     if (!hasDownloadAttr && !strongDownload) return;
+    if (isHidden(btn)) {
+      if (isHiddenByAriaOnly(btn)) {
+        failures.push({ source: 'button', reason: 'hidden_aria' });
+      }
+      return;
+    }
     const filename =
       readAttr(btn, ['data-filename', 'download']) || extractedName || undefined;
     const url = findRelatedUrl(btn, root);
@@ -327,6 +466,7 @@ function scanButtons(root: Element): Candidate[] {
       filename,
       mimeHint,
       kindHint: 'file',
+      sourceType: 'button',
       clickTarget: url ? undefined : btn
     });
   });
@@ -525,14 +665,27 @@ async function readResponseBytes(
   return { tooLarge: false, size: 0 };
 }
 
+function classifyFetchError(err: unknown): AttachmentFailureReason {
+  if (err && typeof err === 'object') {
+    const tagged = err as { name?: unknown; isBridgeFetchTimeout?: unknown };
+    if (tagged.isBridgeFetchTimeout === true || tagged.name === 'TimeoutError') {
+      return 'fetch_timeout';
+    }
+    if (err instanceof TypeError || tagged.name === 'TypeError') {
+      return 'cors_or_network';
+    }
+  }
+  return 'fetch_error';
+}
+
 async function fetchResource(
   url: string,
   fetchImpl: AttachmentFetchFn,
   maxBytes: number
-): Promise<FetchedResource | null> {
+): Promise<FetchResourceResult> {
   if (/^data:/i.test(url)) {
     const match = /^data:([^,]*),(.*)$/is.exec(url);
-    if (!match) return null;
+    if (!match) return { ok: false, reason: 'invalid_data_url' };
     const meta = match[1] ?? '';
     const payload = match[2] ?? '';
     const isBase64 = /;base64/i.test(meta);
@@ -547,25 +700,40 @@ async function fetchResource(
         bytes = new TextEncoder().encode(decodeURIComponent(payload));
       }
     } catch {
-      return null;
+      return { ok: false, reason: 'invalid_data_url' };
     }
     return {
-      headerMime: mime,
-      contentDisposition: '',
-      contentLength: bytes.byteLength,
-      bytes: bytes.byteLength > maxBytes ? undefined : bytes,
-      tooLarge: bytes.byteLength > maxBytes,
-      size: bytes.byteLength
+      ok: true,
+      resource: {
+        headerMime: mime,
+        contentDisposition: '',
+        contentLength: bytes.byteLength,
+        bytes: bytes.byteLength > maxBytes ? undefined : bytes,
+        tooLarge: bytes.byteLength > maxBytes,
+        size: bytes.byteLength
+      }
     };
   }
 
   let res: AttachmentFetchResponse;
   try {
     res = await fetchImpl(url, { credentials: 'same-origin' });
-  } catch {
-    return null;
+  } catch (err) {
+    return { ok: false, reason: classifyFetchError(err) };
   }
-  if (!res || res.ok === false) return null;
+  if (!res) {
+    return { ok: false, reason: 'fetch_error' };
+  }
+  if (res.ok === false) {
+    const status = typeof res.status === 'number' && Number.isInteger(res.status) && res.status >= 100 && res.status <= 599
+      ? res.status
+      : undefined;
+    return {
+      ok: false,
+      reason: status !== undefined ? `http_status_${status}` : 'fetch_error',
+      ...(status !== undefined ? { status } : {})
+    };
+  }
 
   const headerMime = normalizeMime(res.headers?.get?.('content-type'));
   const contentDisposition = res.headers?.get?.('content-disposition') ?? '';
@@ -574,22 +742,28 @@ async function fetchResource(
 
   if (contentLength > maxBytes) {
     return {
-      headerMime,
-      contentDisposition,
-      contentLength,
-      tooLarge: true,
-      size: contentLength
+      ok: true,
+      resource: {
+        headerMime,
+        contentDisposition,
+        contentLength,
+        tooLarge: true,
+        size: contentLength
+      }
     };
   }
 
   const read = await readResponseBytes(res, maxBytes);
   return {
-    headerMime,
-    contentDisposition,
-    contentLength: contentLength >= 0 ? contentLength : read.size,
-    bytes: read.bytes,
-    tooLarge: read.tooLarge,
-    size: read.size
+    ok: true,
+    resource: {
+      headerMime,
+      contentDisposition,
+      contentLength: contentLength >= 0 ? contentLength : read.size,
+      bytes: read.bytes,
+      tooLarge: read.tooLarge,
+      size: read.size
+    }
   };
 }
 
@@ -664,6 +838,26 @@ function createCanvasPayload(
   return { ...base, size: bytes.byteLength, base64: uint8ArrayToBase64(bytes) };
 }
 
+type ExtractUrlCandidateResult =
+  | { ok: true; payload: AttachmentPayload }
+  | { ok: false; failures: AttachmentCandidateFailure[] };
+
+function formatSanitizedAttachmentError(
+  failures: AttachmentCandidateFailure[],
+  succeededCount: number
+): string | undefined {
+  if (failures.length === 0) return undefined;
+  const reasons: string[] = [];
+  for (const failure of failures) {
+    if (!reasons.includes(failure.reason)) {
+      reasons.push(failure.reason);
+    }
+    if (reasons.length >= 6) break;
+  }
+  const prefix = succeededCount === 0 ? '附件提取失败' : '附件提取不完整';
+  return `${prefix}（${failures.length} 项失败：${reasons.join(', ')}）`;
+}
+
 async function extractUrlCandidate(
   candidate: Extract<Candidate, { type: 'url' }>,
   opts: AttachmentExtractionOptions,
@@ -671,7 +865,22 @@ async function extractUrlCandidate(
   maxFileBytes: number,
   fetchImpl: AttachmentFetchFn,
   prefetched?: { url: string; resource: FetchedResource }
-): Promise<AttachmentPayload | null> {
+): Promise<ExtractUrlCandidateResult> {
+  const source = candidate.sourceType;
+  const fail = (
+    reason: AttachmentFailureReason,
+    status?: number,
+    includeDomState = true
+  ): ExtractUrlCandidateResult => {
+    const list: AttachmentCandidateFailure[] = [
+      { source, reason, ...(status !== undefined ? { status } : {}) }
+    ];
+    if (includeDomState && candidate.domState && candidate.domState !== reason) {
+      list.push({ source, reason: candidate.domState });
+    }
+    return { ok: false, failures: list };
+  };
+
   const doc = candidate.element.ownerDocument;
   let url = candidate.url ? resolveUrl(candidate.url, doc) : undefined;
   let filename = candidate.filename?.trim() || '';
@@ -683,23 +892,26 @@ async function extractUrlCandidate(
     resource = prefetched.resource;
   } else if (!url && candidate.clickTarget) {
     const captured = await captureDownloadByClick(candidate.clickTarget, opts, maxFileBytes, fetchImpl);
-    if (!captured) return null;
+    if (!captured) return fail('click_capture_failed', undefined, false);
     url = captured.url;
     resource = captured.resource;
   }
 
-  if (!url) return null;
-  if (/^(?:javascript:|#|mailto:)/i.test(url)) return null;
+  if (!url) return fail('no_src', undefined, false);
+  if (/^(?:javascript:|#|mailto:)/i.test(url)) return fail('no_src', undefined, false);
 
   const preExt = getExtension(filename);
-  if (preExt && !isAllowedCandidateExtension(preExt)) return null;
+  if (preExt && !isAllowedCandidateExtension(preExt)) return fail('disallowed_extension', undefined, false);
   const urlExt = getExtension(urlPathBasename(url));
-  if (urlExt && !isAllowedCandidateExtension(urlExt)) return null;
+  if (urlExt && !isAllowedCandidateExtension(urlExt)) return fail('disallowed_extension', undefined, false);
 
   if (!resource) {
-    resource = await fetchResource(url, fetchImpl, maxFileBytes);
+    const fetched = await fetchResource(url, fetchImpl, maxFileBytes);
+    if (!fetched.ok) {
+      return fail(fetched.reason, fetched.status, true);
+    }
+    resource = fetched.resource;
   }
-  if (!resource) return null;
 
   const rawHeaderMime = normalizeMime(resource.headerMime);
   const headerMime =
@@ -708,8 +920,9 @@ async function extractUrlCandidate(
       : rawHeaderMime;
   if (headerMime) {
     const mimeProbe = classifyAttachment(`probe.${extensionForMime(headerMime) || 'bin'}`, headerMime);
-    if (mimeProbe.reason === 'executable_not_allowed') return null;
-    if (!mimeProbe.allowed) return null;
+    if (mimeProbe.reason === 'executable_not_allowed' || !mimeProbe.allowed) {
+      return fail('disallowed_mime', undefined, false);
+    }
   }
 
   if (!filename) {
@@ -728,7 +941,13 @@ async function extractUrlCandidate(
   }
 
   const classification = classifyAttachment(filename, resolvedMime);
-  if (!classification.allowed) return null;
+  if (!classification.allowed) {
+    return fail(
+      classification.reason === 'executable_not_allowed' ? 'disallowed_extension' : 'disallowed_mime',
+      undefined,
+      false
+    );
+  }
 
   const base = {
     filename: classification.filename,
@@ -741,23 +960,29 @@ async function extractUrlCandidate(
 
   if (resource.tooLarge) {
     return {
-      ...base,
-      size: resource.size > 0 ? resource.size : resource.contentLength > 0 ? resource.contentLength : 0,
-      overLimit: true
+      ok: true,
+      payload: {
+        ...base,
+        size: resource.size > 0 ? resource.size : resource.contentLength > 0 ? resource.contentLength : 0,
+        overLimit: true
+      }
     };
   }
 
   const bytes = resource.bytes;
-  if (!bytes) return null;
+  if (!bytes || bytes.byteLength === 0) return fail('zero_bytes', undefined, true);
   if (bytes.byteLength > maxFileBytes) {
-    return { ...base, size: bytes.byteLength, overLimit: true };
+    return { ok: true, payload: { ...base, size: bytes.byteLength, overLimit: true } };
   }
-  if (hasExecutableMagic(bytes)) return null;
+  if (hasExecutableMagic(bytes)) return fail('executable_magic', undefined, false);
 
   return {
-    ...base,
-    size: bytes.byteLength,
-    base64: uint8ArrayToBase64(bytes)
+    ok: true,
+    payload: {
+      ...base,
+      size: bytes.byteLength,
+      base64: uint8ArrayToBase64(bytes)
+    }
   };
 }
 
@@ -779,7 +1004,7 @@ async function captureDownloadByClick(
     if (href) before.add(href);
   });
 
-  const started = new Map<string, Promise<FetchedResource | null>>();
+  const started = new Map<string, Promise<FetchResourceResult>>();
   const urls: string[] = [];
 
   const consider = (rawHref: string | null | undefined) => {
@@ -838,9 +1063,9 @@ async function captureDownloadByClick(
   for (const candidateUrl of urls) {
     const promise = started.get(candidateUrl);
     if (!promise) continue;
-    const resource = await promise;
-    if (resource) {
-      return { url: candidateUrl, resource };
+    const result = await promise;
+    if (result.ok) {
+      return { url: candidateUrl, resource: result.resource };
     }
   }
   return null;
@@ -848,28 +1073,31 @@ async function captureDownloadByClick(
 
 /**
  * Extracts generated images, downloadable files and Canvas text from one
- * assistant response container. User upload/input areas are never scanned.
+ * assistant response container and returns sanitized candidate failure details.
  */
-export async function extractAttachmentsFromResponse(
+export async function extractAttachmentsDetailed(
   responseEl: Element,
   opts: AttachmentExtractionOptions = {}
-): Promise<AttachmentPayload[]> {
-  if (!responseEl || responseEl.nodeType !== 1) return [];
-  if (isInsideUserArea(responseEl)) return [];
+): Promise<AttachmentExtractionResult> {
+  if (!responseEl || responseEl.nodeType !== 1) return { attachments: [], failures: [] };
+  if (isInsideUserArea(responseEl)) return { attachments: [], failures: [] };
 
   const maxFileBytes = opts.maxFileBytes ?? ATTACHMENT_LIMITS.MAX_FILE_BYTES;
   const maxCount = opts.maxCount ?? ATTACHMENT_LIMITS.MAX_COUNT;
   const maxTotalBytes = opts.maxTotalBytes ?? ATTACHMENT_LIMITS.MAX_TOTAL_BYTES;
   const maxCanvasChars = opts.maxCanvasChars ?? ATTACHMENT_LIMITS.MAX_CANVAS_CHARS;
   const rawFetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as AttachmentFetchFn);
-  if (typeof rawFetchImpl !== 'function') return [];
+  if (typeof rawFetchImpl !== 'function') return { attachments: [], failures: [] };
   const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const fetchImpl: AttachmentFetchFn = (url, init) =>
     new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`附件抓取超时（${fetchTimeoutMs}ms）`)),
-        fetchTimeoutMs
-      );
+      const timer = setTimeout(() => {
+        const timeoutErr = Object.assign(new Error(`附件抓取超时（${fetchTimeoutMs}ms）`), {
+          name: 'TimeoutError',
+          isBridgeFetchTimeout: true
+        });
+        reject(timeoutErr);
+      }, fetchTimeoutMs);
       Promise.resolve()
         .then(() => rawFetchImpl(url, init))
         .then(
@@ -884,12 +1112,26 @@ export async function extractAttachmentsFromResponse(
         );
     });
 
+  const failures: AttachmentCandidateFailure[] = [];
+  const recordFailure = (failure: AttachmentCandidateFailure) => {
+    failures.push(failure);
+    try {
+      opts.onFailure?.(failure);
+    } catch {
+      // ignore callback failures
+    }
+  };
+
+  const scanFailures: AttachmentCandidateFailure[] = [];
   const candidates: Candidate[] = [
     ...scanCanvas(responseEl),
-    ...scanImages(responseEl),
-    ...scanLinks(responseEl),
-    ...scanButtons(responseEl)
+    ...scanImages(responseEl, scanFailures),
+    ...scanLinks(responseEl, scanFailures),
+    ...scanButtons(responseEl, scanFailures)
   ];
+  for (const failure of scanFailures) {
+    recordFailure(failure);
+  }
   sortCandidates(candidates);
 
   const results: AttachmentPayload[] = [];
@@ -898,15 +1140,27 @@ export async function extractAttachmentsFromResponse(
   let totalPayloadBytes = 0;
 
   for (const candidate of candidates) {
-    if (results.length >= maxCount) break;
+    if (results.length >= maxCount) {
+      recordFailure({
+        source: candidate.type === 'canvas' ? 'canvas' : candidate.sourceType,
+        reason: 'over_count_limit'
+      });
+      break;
+    }
 
     if (candidate.type === 'canvas') {
       const dedupeKey = `${candidate.filename ?? ''}|${candidate.text}`;
       if (seenCanvas.has(dedupeKey)) continue;
       seenCanvas.add(dedupeKey);
       const payload = createCanvasPayload(candidate, opts, results.length, maxFileBytes, maxCanvasChars);
-      if (!payload) continue;
-      if (payload.base64 && totalPayloadBytes + payload.size > maxTotalBytes) break;
+      if (!payload) {
+        recordFailure({ source: 'canvas', reason: 'disallowed_mime' });
+        continue;
+      }
+      if (payload.base64 && totalPayloadBytes + payload.size > maxTotalBytes) {
+        recordFailure({ source: 'canvas', reason: 'over_total_limit' });
+        break;
+      }
       results.push(payload);
       totalPayloadBytes += payload.base64 ? payload.size : 0;
       continue;
@@ -918,20 +1172,79 @@ export async function extractAttachmentsFromResponse(
       if (seenUrls.has(resolved)) continue;
       seenUrls.add(resolved);
     }
-    const payload = await extractUrlCandidate(
+    const extracted = await extractUrlCandidate(
       candidate,
       opts,
       results.length,
       maxFileBytes,
       fetchImpl
     );
-    if (!payload) continue;
-    if (payload.base64 && totalPayloadBytes + payload.size > maxTotalBytes) break;
+    if (!extracted.ok) {
+      for (const failure of extracted.failures) {
+        recordFailure(failure);
+      }
+      continue;
+    }
+    const payload = extracted.payload;
+    if (payload.base64 && totalPayloadBytes + payload.size > maxTotalBytes) {
+      recordFailure({ source: candidate.sourceType, reason: 'over_total_limit' });
+      break;
+    }
     results.push(payload);
     totalPayloadBytes += payload.base64 ? payload.size : 0;
   }
 
-  return results;
+  const attachmentError = formatSanitizedAttachmentError(failures, results.length);
+  if (attachmentError) {
+    try {
+      opts.onError?.(attachmentError);
+    } catch {
+      // ignore callback failures
+    }
+  }
+  return {
+    attachments: results,
+    failures,
+    ...(attachmentError ? { attachmentError } : {})
+  };
+}
+
+/**
+ * Extracts generated images, downloadable files and Canvas text from one
+ * assistant response container. User upload/input areas are never scanned.
+ */
+export async function extractAttachmentsFromResponse(
+  responseEl: Element,
+  opts: AttachmentExtractionOptions = {}
+): Promise<AttachmentPayload[]> {
+  const result = await extractAttachmentsDetailed(responseEl, opts);
+  return result.attachments;
+}
+
+/**
+ * Inspects assistant response containers while distinguishing genuinely missing
+ * history from existing `<model-response>` nodes hidden by an open modal/lightbox
+ * using ancestor `aria-hidden="true"`.
+ */
+export function inspectAssistantResponseRoots(doc: Document): AssistantRootDiagnostics {
+  const modelResponses = Array.from(doc.querySelectorAll<HTMLElement>('model-response')).filter(
+    (el) => !isInsideUserArea(el)
+  );
+  const rawCandidates =
+    modelResponses.length > 0
+      ? modelResponses
+      : Array.from(doc.querySelectorAll<HTMLElement>('[data-response-id]')).filter(
+          (el) => !isInsideUserArea(el)
+        );
+  const ariaHiddenCount = rawCandidates.filter((el) => isHiddenByAriaOnly(el)).length;
+  const visibleRoots = getAssistantResponseRoots(doc);
+  const hasOpenOverlay = findOpenModalOverlay(doc) !== null;
+  return {
+    visibleRoots,
+    rawCount: rawCandidates.length,
+    ariaHiddenCount,
+    hasOpenOverlay
+  };
 }
 
 /**

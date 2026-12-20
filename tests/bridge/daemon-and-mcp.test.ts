@@ -738,3 +738,103 @@ it('preserves sanitized inject stats keys while stripping raw prompt/draft field
     diffKind: 'whitespace_diff'
   });
 });
+
+it('emits sanitized attachment_warning log on ok:true with attachmentError or rejected attachments', async () => {
+  const logs: string[] = [];
+  const token = 'SECRET_DAEMON_TOKEN';
+  const targetId = '2ea905a6947d9480';
+  const daemon = daemonMod.createBridgeDaemon({
+    ephemeral: true,
+    token,
+    minIntervalMs: 0,
+    logger: (line: string) => logs.push(line)
+  });
+  activeDaemons.push(daemon);
+  let mode: 'error' | 'rejected' = 'error';
+  const ws = createMockExtensionSocket((send, { requestId }) => {
+    send({ type: 'TASK_ACCEPTED', requestId, taskId: 'task_att_warn' });
+    if (mode === 'error') {
+      send({
+        type: 'TASK_DONE',
+        requestId,
+        taskId: 'task_att_warn',
+        conversationId: targetId,
+        finalText: 'SECRET_FINAL_TEXT',
+        attachmentError:
+          '附件提取失败：https://user:pass@gemini.google.com/img.png?token=SECRET_TOKEN_XYZ#SECRET_HASH http_status_403'
+      });
+    } else {
+      send({
+        type: 'TASK_DONE',
+        requestId,
+        taskId: 'task_att_warn',
+        conversationId: targetId,
+        finalText: 'ok',
+        attachments: [
+          {
+            filename: 'bad.exe',
+            mimeType: 'application/x-msdownload',
+            size: 16,
+            base64: Buffer.from('MZ12345678901234').toString('base64')
+          }
+        ]
+      });
+    }
+  });
+  daemon.attachExtensionSocket(ws);
+  ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
+  const invoke = createInMemoryHttpCall(daemon);
+
+  const res1 = await invoke('/bridge/ask', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ prompt: 'SECRET_PROMPT', conversation: targetId })
+  });
+  expect(res1.status).toBe(200);
+  expect((await res1.json())).toMatchObject({ ok: true });
+
+  mode = 'rejected';
+  const res2 = await invoke('/bridge/ask', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ prompt: 'second', conversation: targetId })
+  });
+  expect(res2.status).toBe(200);
+
+  expect(logs).toHaveLength(2);
+  const first = JSON.parse((logs[0] ?? '').slice('[GeminiWebBridge] attachment_warning '.length));
+  expect(logs[0]).toContain('[GeminiWebBridge] attachment_warning ');
+  expect(first).toMatchObject({
+    event: 'attachment_warning',
+    taskId: 'task_att_warn',
+    route: { id: targetId, accountIndex: 0, taskName: null },
+    attachmentCount: 0,
+    storedCount: 0,
+    rejectedCount: 0
+  });
+  expect(first.attachmentError).toContain('[redacted_url]');
+  expect(first.attachmentError).toContain('http_status_403');
+
+  const second = JSON.parse((logs[1] ?? '').slice('[GeminiWebBridge] attachment_warning '.length));
+  expect(second).toMatchObject({
+    event: 'attachment_warning',
+    taskId: 'task_att_warn',
+    route: { id: targetId, accountIndex: 0, taskName: null },
+    attachmentCount: 1,
+    storedCount: 0,
+    rejectedCount: 1,
+    rejectedReasons: ['executable_not_allowed']
+  });
+
+  const combined = logs.join('\n');
+  for (const secret of [
+    'SECRET_TOKEN_XYZ',
+    'SECRET_HASH',
+    'SECRET_PROMPT',
+    'SECRET_FINAL_TEXT',
+    'SECRET_DAEMON_TOKEN',
+    'user:pass'
+  ]) {
+    expect(combined).not.toContain(secret);
+  }
+});
