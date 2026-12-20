@@ -1,3 +1,7 @@
+import type { AttachmentDescriptor, AttachmentPayload } from './attachments';
+
+export type { AttachmentDescriptor, AttachmentPayload } from './attachments';
+
 export const LIMITS = {
   MAX_AUTO_TURNS: 3,
   AUTO_COOLDOWN_MIN_MS: 5000,
@@ -79,6 +83,7 @@ export interface SessionTask {
   deadlineAt: number | null;
   latestChunk: string;
   finalText: string | null;
+  attachments?: AttachmentDescriptor[];
   errorCode: BridgeErrorCode | null;
   errorMessage: string | null;
 }
@@ -150,7 +155,7 @@ export type BridgeCommand =
     }
   | {
       type: 'GEMINI_DONE';
-      payload: { taskId: string; finalText: string };
+      payload: { taskId: string; finalText: string; attachments?: AttachmentPayload[] };
     }
   | {
       type: 'GEMINI_ERROR';

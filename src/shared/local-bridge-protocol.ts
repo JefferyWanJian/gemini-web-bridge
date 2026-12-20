@@ -1,3 +1,4 @@
+import type { AttachmentPayload } from './attachments';
 import { BridgeErrorCode } from './types';
 
 export type DaemonToExtensionMessage =
@@ -44,6 +45,7 @@ export type ExtensionToDaemonMessage =
       taskId: string;
       finalText: string;
       modelLabel: string | null;
+      attachments?: AttachmentPayload[];
     }
   | {
       type: 'TASK_ERROR';

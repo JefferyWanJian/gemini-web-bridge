@@ -151,4 +151,87 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     await vi.advanceTimersByTimeAsync(200);
     await assertion;
   });
+
+  it('emits attachments extracted from the new assistant response only', async () => {
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const fetched: string[] = [];
+    const fetchImpl = async (url: string) => {
+      fetched.push(url);
+      const bytes = new Uint8Array(png);
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/png' : null) },
+        arrayBuffer: async () => buffer.slice(0)
+      };
+    };
+
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <bard-mode-switcher><button>Gemini Pro</button></bard-mode-switcher>
+        <infinite-scroller>
+          <model-response>
+            <message-content><img src="blob:https://gemini.google.com/old" data-filename="old.png"></message-content>
+          </model-response>
+        </infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const controller = new AbortController();
+    let captured: Array<{ filename: string; mimeType: string; size: number; base64?: string }> = [];
+    const onAttachments = vi.fn((items) => {
+      captured = items;
+    });
+
+    const promise = adapter.sendAndStream('画出新图片', {
+      newChat: false,
+      onDelta: () => undefined,
+      onAttachments,
+      attachmentExtraction: { fetchImpl: fetchImpl as never, clickWaitMs: 0 },
+      signal: controller.signal,
+      completionStableMs: 2500,
+      throttleMs: 100,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '新回复';
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'blob:https://gemini.google.com/new');
+    img.setAttribute('data-filename', 'new.png');
+    content.appendChild(img);
+    modelResp.appendChild(content);
+    scroller.appendChild(modelResp);
+
+    doc.querySelector('.stop-button')?.remove();
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.appendChild(actions);
+
+    await vi.advanceTimersByTimeAsync(2700);
+    const finalText = await promise;
+    expect(finalText).toBe('新回复');
+    expect(onAttachments).toHaveBeenCalledTimes(1);
+    expect(fetched).toEqual(['blob:https://gemini.google.com/new']);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({
+      filename: 'new.png',
+      mimeType: 'image/png',
+      size: png.length
+    });
+    expect(captured[0]?.base64).toBe(Buffer.from(png).toString('base64'));
+  });
 });

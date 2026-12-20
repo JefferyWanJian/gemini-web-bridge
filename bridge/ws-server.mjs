@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB safety cap
+const MAX_FRAME_BYTES = 128 * 1024 * 1024; // 128 MiB safety cap (base64 attachments up to ~40 MiB total)
 
 export function computeAcceptKey(secWebSocketKey) {
   return createHash('sha1').update(`${secWebSocketKey}${WS_GUID}`).digest('base64');

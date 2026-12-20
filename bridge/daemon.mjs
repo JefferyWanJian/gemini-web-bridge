@@ -1,7 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs';
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
+import { persistPublicBaseUrlFromEnv, resolvePublicBaseUrl } from './bridge-config.mjs';
 import {
   buildChatCompletionChunk,
   buildChatCompletionResponse,
@@ -73,6 +76,17 @@ function sendJson(res, statusCode, data) {
 
 export function createBridgeDaemon(options = {}) {
   const authConfig = ensureAuthConfig(options);
+  const attachmentStore = new AttachmentStore({
+    outputDir: options.outputDir,
+    maxFileBytes: options.maxAttachmentBytes,
+    maxCount: options.maxAttachments,
+    maxTotalBytes: options.maxTotalAttachmentBytes,
+    now: options.now
+  });
+  if (!options.ephemeral && options.persistConfig !== false) {
+    persistPublicBaseUrlFromEnv(options);
+  }
+  const publicBaseUrl = resolvePublicBaseUrl(options);
   const minIntervalMs =
     typeof options.minIntervalMs === 'number' && options.minIntervalMs >= 0
       ? options.minIntervalMs
@@ -106,6 +120,22 @@ export function createBridgeDaemon(options = {}) {
       current.reject(outcome.error);
     }
     scheduleNextDispatch();
+  }
+
+  function decorateAttachments(metas) {
+    if (!Array.isArray(metas)) return [];
+    const localBase = `http://${authConfig.host}:${getActualPort()}`;
+    const base = publicBaseUrl || localBase;
+    return metas.map((meta) => {
+      if (!meta || typeof meta !== 'object') return meta;
+      if (!meta.stored || typeof meta.downloadPath !== 'string') return meta;
+      return {
+        ...meta,
+        localUrl: `${localBase}${meta.downloadPath}`,
+        downloadUrl: `${base}${meta.downloadPath}`,
+        ...(publicBaseUrl ? { publicBaseUrl } : {})
+      };
+    });
   }
 
   function scheduleNextDispatch() {
@@ -255,13 +285,31 @@ export function createBridgeDaemon(options = {}) {
         return;
 
       case 'TASK_DONE':
-        if (activeRequest && activeRequest.requestId === msg.requestId) {
-          finishActiveRequest({
-            ok: true,
-            finalText: typeof msg.finalText === 'string' ? msg.finalText : '',
-            modelLabel: msg.modelLabel ?? 'gemini-web',
-            taskId: msg.taskId ?? null
-          });
+        if (
+          activeRequest &&
+          activeRequest.requestId === msg.requestId &&
+          !activeRequest.settlingAttachments
+        ) {
+          activeRequest.settlingAttachments = true;
+          clearTimeout(activeRequest.timer);
+          const finalText = typeof msg.finalText === 'string' ? msg.finalText : '';
+          const modelLabel = msg.modelLabel ?? 'gemini-web';
+          const taskId = msg.taskId ?? null;
+          const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          void attachmentStore
+            .saveAll(rawAttachments)
+            .then((metas) => decorateAttachments(metas))
+            .catch(() => [])
+            .then((attachments) => {
+              if (activeRequest?.requestId !== msg.requestId) return;
+              finishActiveRequest({
+                ok: true,
+                finalText,
+                modelLabel,
+                taskId,
+                attachments
+              });
+            });
         }
         return;
 
@@ -288,6 +336,8 @@ export function createBridgeDaemon(options = {}) {
       extensionQueueState,
       openaiBaseUrl: `http://${authConfig.host}:${getActualPort()}/v1`,
       wsUrl: `ws://${authConfig.host}:${getActualPort()}/ws`,
+      attachmentsDir: attachmentStore.rootDir,
+      attachmentsPublicBaseUrl: publicBaseUrl || null,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
     };
   }
@@ -296,6 +346,59 @@ export function createBridgeDaemon(options = {}) {
     const bearer = extractBearerToken(req);
     const queryToken = urlObj.searchParams.get('token') || '';
     return safeTokenEquals(bearer, authConfig.token) || safeTokenEquals(queryToken, authConfig.token);
+  }
+
+  async function handleAttachmentDownload(req, res, pathname) {
+    const match = /^\/attachments\/([^/]+)(?:\/([^/]*))?$/.exec(pathname);
+    if (!match) {
+      return sendJson(res, 404, { error: { message: 'Attachment not found', type: 'not_found' } });
+    }
+    let id;
+    try {
+      id = decodeURIComponent(match[1] || '');
+    } catch {
+      return sendJson(res, 400, { error: { message: 'Malformed attachment id', type: 'invalid_request_error' } });
+    }
+    if (!/^att_[a-zA-Z0-9]{6,64}$/.test(id)) {
+      return sendJson(res, 404, { error: { message: 'Attachment not found', type: 'not_found' } });
+    }
+    let filename;
+    if (match[2] !== undefined && match[2] !== '') {
+      try {
+        filename = decodeURIComponent(match[2]);
+      } catch {
+        return sendJson(res, 400, { error: { message: 'Malformed attachment filename', type: 'invalid_request_error' } });
+      }
+      if (
+        filename.includes('/') ||
+        filename.includes('\\') ||
+        filename.includes('\u0000') ||
+        filename.includes('..') ||
+        filename.length > 255
+      ) {
+        return sendJson(res, 404, { error: { message: 'Attachment not found', type: 'not_found' } });
+      }
+    }
+    const resolved = attachmentStore.resolveDownload(id, filename);
+    if (!resolved) {
+      return sendJson(res, 404, { error: { message: 'Attachment not found', type: 'not_found' } });
+    }
+    let data;
+    try {
+      data = await readFile(resolved.filePath);
+    } catch {
+      return sendJson(res, 404, { error: { message: 'Attachment not found', type: 'not_found' } });
+    }
+    const meta = decorateAttachments([resolved.meta])[0] || resolved.meta;
+    if (res.writableEnded) return;
+    res.writeHead(200, {
+      'Content-Type': meta.mimeType || 'application/octet-stream',
+      'Content-Length': data.length,
+      'Content-Disposition': buildContentDisposition(meta.filename),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store'
+    });
+    res.end(data);
   }
 
   async function handleHttpRequest(req, res) {
@@ -314,6 +417,10 @@ export function createBridgeDaemon(options = {}) {
           code: 'invalid_api_key'
         }
       });
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/attachments/')) {
+      return handleAttachmentDownload(req, res, pathname);
     }
 
     if (req.method === 'GET' && pathname === '/v1/models') {
@@ -351,12 +458,16 @@ export function createBridgeDaemon(options = {}) {
           accountIndex: body.account_index ?? null,
           preferPopup: body.prefer_popup ?? true
         });
-        return sendJson(res, 200, {
+        const responseBody = {
           ok: true,
           text: result.finalText,
           model: result.modelLabel,
           taskId: result.taskId
-        });
+        };
+        if (Array.isArray(result.attachments) && result.attachments.length > 0) {
+          responseBody.attachments = result.attachments;
+        }
+        return sendJson(res, 200, responseBody);
       } catch (err) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
@@ -414,7 +525,8 @@ export function createBridgeDaemon(options = {}) {
               id: completionId,
               model,
               content: result.finalText,
-              created
+              created,
+              attachments: result.attachments
             })
           );
         }
@@ -501,15 +613,17 @@ export function createBridgeDaemon(options = {}) {
                 })
               );
             }
-            writeSse(
-              buildChatCompletionChunk({
-                id: completionId,
-                model,
-                delta: {},
-                finishReason: 'stop',
-                created
-              })
-            );
+            const finalChunk = buildChatCompletionChunk({
+              id: completionId,
+              model,
+              delta: {},
+              finishReason: 'stop',
+              created
+            });
+            if (Array.isArray(result.attachments) && result.attachments.length > 0) {
+              finalChunk.attachments = result.attachments;
+            }
+            writeSse(finalChunk);
             writeSse('[DONE]');
             res.end();
           }
@@ -609,6 +723,7 @@ export function createBridgeDaemon(options = {}) {
 
   return {
     authConfig,
+    attachmentStore,
     server,
     handleHttpRequest,
     attachExtensionSocket,
@@ -660,6 +775,7 @@ if (isMain) {
       console.error(`[GeminiWebBridge] Extension WS URL : ws://${info.host}:${info.port}/ws`);
       console.error(`[GeminiWebBridge] OpenAI Base URL  : http://${info.host}:${info.port}/v1`);
       console.error(`[GeminiWebBridge] Auth config file : ${info.authFilePath}`);
+      console.error(`[GeminiWebBridge] Attachments dir  : ${daemon.attachmentStore.rootDir}`);
     })
     .catch((err) => {
       console.error('[GeminiWebBridge] Failed to start daemon:', err.message);

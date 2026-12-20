@@ -1,3 +1,4 @@
+import { AttachmentPayload } from '../../shared/attachments';
 import { BridgeCommand, LIMITS } from '../../shared/types';
 import { GeminiAdapter, GeminiAdapterError } from './adapter';
 
@@ -34,6 +35,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
   let lastSentAt = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let latestBuffered = '';
+  let latestAttachments: AttachmentPayload[] = [];
 
   const flushChunk = () => {
     if (pendingTimer) {
@@ -62,6 +64,9 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
         };
         void chrome.runtime.sendMessage(cmd).catch(() => undefined);
       },
+      onAttachments: (attachments) => {
+        latestAttachments = Array.isArray(attachments) ? attachments : [];
+      },
       onDelta: (text) => {
         latestBuffered = text;
         const elapsed = Date.now() - lastSentAt;
@@ -78,7 +83,10 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       }
       const cmd: BridgeCommand = {
         type: 'GEMINI_DONE',
-        payload: { taskId, finalText }
+        payload:
+          latestAttachments.length > 0
+            ? { taskId, finalText, attachments: latestAttachments }
+            : { taskId, finalText }
       };
       void chrome.runtime.sendMessage(cmd).catch(() => undefined);
     })

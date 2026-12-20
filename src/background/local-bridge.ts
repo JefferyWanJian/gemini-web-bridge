@@ -3,6 +3,7 @@ import {
   ExtensionToDaemonMessage,
   isLoopbackWsUrl
 } from '../shared/local-bridge-protocol';
+import type { AttachmentPayload } from '../shared/attachments';
 import {
   BridgeErrorCode,
   DEFAULT_LOCAL_BRIDGE_CONFIG,
@@ -337,10 +338,19 @@ export class LocalBridgeClient {
     this.send({ type: 'TASK_CHUNK', requestId, taskId, text });
   }
 
-  notifyDone(taskId: string, finalText: string, modelLabel: string | null): void {
+  notifyDone(
+    taskId: string,
+    finalText: string,
+    modelLabel: string | null,
+    attachments?: AttachmentPayload[]
+  ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) return;
-    this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel });
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel, attachments });
+    } else {
+      this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel });
+    }
     this.sendStatusReport();
   }
 

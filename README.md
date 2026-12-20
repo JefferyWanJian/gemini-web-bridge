@@ -29,6 +29,7 @@
 
 - **本地 MCP Server（`stdio`）**：提供 `ask_gemini_web` 与 `gemini_bridge_status` 工具，启动时如本机守护进程未运行可自动拉起；默认每次开启新对话（`new_chat: true`）以隔离多工作区上下文。
 - **本地 OpenAI 兼容端点**：同一守护进程暴露 `/v1/models`、`/v1/chat/completions`（支持非流式与 `stream: true` 增量 SSE）及 `/health`。
+- **附件回传层**：自动提取 Gemini 助手回复区生成的图片、PDF/Office/zip/代码/文本文件与 Canvas 文本，落盘到 `~/GeminiBridgeFiles/<YYYY-MM-DD>/` 并通过 Bearer 鉴权下载接口回传给远程调用方。
 - **Token 鉴权与回环隔离**：本机守护进程仅监听 `127.0.0.1`，所有 HTTP 与 WebSocket 请求均需校验本机随机生成的 Bearer Token（新版扩展通过 WebSocket 子协议传递凭据，连接地址中不含 Token）；扩展侧强制拒绝非 `127.0.0.1` / `localhost` / `[::1]` 的 WebSocket 连接地址。
 - **全局串行队列与限速**：无论本地有多少个并行 Agent 同时发起请求，守护进程与扩展均按 FIFO 严格串行调度，并强制保持最小发送间隔，降低高频并发风险。
 - **本地敏感凭据扫描**：转发给网页端前默认扫描常见敏感凭据模式（API Key、AWS Key、PEM 私钥、JWT、GitHub PAT、Bearer Token 等），命中即拦截。
@@ -106,7 +107,7 @@ npm run bridge:token
 
 可用 MCP 工具：
 - `gemini_bridge_status()`：检查守护进程状态、扩展连接状态与鉴权就绪状态。
-- `ask_gemini_web(prompt, new_chat?, timeout_ms?, allow_secrets?)`：发送提示词并返回 Gemini 网页端回复。
+- `ask_gemini_web(prompt, new_chat?, timeout_ms?, allow_secrets?)`：发送提示词并返回 Gemini 网页端回复；若回复区产生附件，会在文本回复后追加附件元信息 JSON（及 `structuredContent.attachments`），不含内联 base64。
 
 ### 4. 启动与调用 OpenAI 兼容端点
 
@@ -126,6 +127,77 @@ npm run bridge:daemon
 打开 `https://chatgpt.com` 后：
 - 输入 `/gemini 你的问题` 按 Enter 可直接呼出侧边栏流式查看回复；
 - 点击回复下方的「交给 Gemini 复核」可一键复核。
+
+### 6. 附件回传层（图片 / 文档 / Canvas 文本）
+
+Gemini 助手回复区生成的内容会由扩展自动提取、经 WebSocket 以 base64 回传给守护进程，守护进程校验后落盘，并只在响应中返回元信息与可供拉取的下载地址。
+
+#### 输出目录与限制配置
+
+- **默认输出目录**：`~/GeminiBridgeFiles/<YYYY-MM-DD>/`（按本地日期分目录）。
+- **目录覆盖**：环境变量 `GEMINI_BRIDGE_FILES_DIR`（或 `GEMINI_BRIDGE_OUTPUT_DIR`），或 `createBridgeDaemon({ outputDir })`。
+- **限制**（默认值，可用环境变量或 daemon 选项覆盖）：
+  - 单文件上限：20 MiB（`GEMINI_BRIDGE_MAX_ATTACHMENT_BYTES` / `maxAttachmentBytes`）
+  - 附件数量上限：10（`GEMINI_BRIDGE_MAX_ATTACHMENTS` / `maxAttachments`）
+  - 总大小上限：40 MiB（`GEMINI_BRIDGE_MAX_TOTAL_ATTACHMENT_BYTES` / `maxTotalAttachmentBytes`）
+- **Muse 下载地址前缀（持久化配置）**：`downloadUrl` 的基址按优先级 `daemon 选项 publicBaseUrl` > 环境变量 `GEMINI_BRIDGE_PUBLIC_BASE_URL` > 非敏感配置文件 `~/.gemini-web-bridge/config.json` 中的 `publicBaseUrl` 解析（可选环境变量 `GEMINI_BRIDGE_CONFIG_DIR` / `GEMINI_BRIDGE_CONFIG_PATH` 覆盖配置路径）。即使后续由 MCP 自动拉起 daemon 且未设置环境变量，也会读取 `config.json`，因此元信息里的 `downloadUrl` 仍指向 Tailscale 8443 等远程可达地址，而不会退回不可达的本机地址。
+
+  配置文件只保存非敏感值，**不要写入 Token**；Token 仍只保存在 `auth.json`，鉴权语义不变。示例：
+
+  ```json
+  {
+    "publicBaseUrl": "https://your-mac.tailnet.ts.net:8443"
+  }
+  ```
+
+  首次手动启动 daemon 时若设置了 `GEMINI_BRIDGE_PUBLIC_BASE_URL`，daemon 也会尽力将该非敏感基址写入 `config.json`，便于之后 MCP 无环境变量自动拉起时继续生效。未配置时 `downloadUrl` 回退到本地 `http://127.0.0.1:18765`；`localUrl` 始终是本机地址，`downloadPath` 是相对路径。
+
+#### 附件提取范围
+
+- **只扫描 Gemini 助手回复区**（`model-response` / 助手消息容器），显式排除 `user-query`、用户上传区与输入框；按回复分组，适配器只取本次新回复，避免误取旧消息或用户上传附件。
+- **图片**：回复区中的 `<img>`（含 `blob:`、`data:`、https 地址），在页面上下文 `fetch` 后转 base64。
+- **文档/代码/文本文件**：回复区中的下载链接、`download` 链接、`blob:` 链接、带下载语义的按钮（含点击后在页面内生成的下载链接），在页面内获取字节并转 base64。
+- **Canvas 文本**：`canvas-panel` / `canvas-document` / `canvas-output` / `generated-canvas` / Canvas 编辑器等输出中的 Markdown、纯文本直接抓取为 `text/markdown` 或 `text/plain` 附件（`kind: "canvas"`）。
+- 没有附件时，HTTP / MCP 响应与旧版一致（不新增字段）。
+
+#### 返回格式（元信息，不含 base64）
+
+- `POST /bridge/ask` 在存在附件时附带 `attachments` 数组；每项包含：`id`、`filename`、`originalFilename`、`mimeType`、`size`、`kind`（`image` / `file` / `canvas`）、`source`、`responseIndex`、`order`、`stored`，成功落盘时还有 `dateDir`、`storedFilename`、`path`（本机绝对路径）、`downloadPath`、`downloadUrl`、`localUrl`、`createdAt`。
+- `POST /v1/chat/completions` 非流式：`choices[0].message.content` 仍是纯文本；存在附件时顶层增加 `attachments`，并在 `choices[0].message.attachments` 放置同一份元信息。
+- `POST /v1/chat/completions` 流式：在 `finish_reason: "stop"` 的最后一个 SSE chunk（`data: [DONE]` 之前）附带 `attachments` 字段；其余内容增量不变。
+- MCP `ask_gemini_web`：第一个 `content` 仍是 Gemini 文本回复；有附件时追加第二个 JSON 文本块 `{ "attachments": [...] }` 及 `structuredContent.attachments`。
+- 超限或未落盘的附件仍返回元信息，但 `stored: false`、`rejected: true`、`reason`（如 `file_too_large`、`executable_not_allowed`、`type_mismatch`、`invalid_base64`、`total_size_exceeded`），没有 `path` / `downloadUrl`，且无法通过下载接口拉取。
+
+#### 安全规则
+
+- **类型白名单**：图片（png/jpg/jpeg/gif/webp/bmp/avif/svg 等）、PDF、Office（docx/xlsx/pptx/doc/xls/ppt）、zip、文本与代码文件（txt/md/json/csv/xml/yaml/html/css/js/ts/py/go/rs/java/c/cpp 等）。
+- **可执行文件一律拒绝**：按扩展名（exe/msi/dmg/pkg/app/com/scr/bat/cmd/sh/bash/zsh/ps1/jar/apk/dll 等）、MIME（`application/x-msdownload`、`application/x-sh` 等）以及魔数（PE `MZ`、ELF、Mach-O、`#!` shell 脚本、DMG/`xar!` 等）多重校验；伪装扩展名的可执行字节同样拒绝。
+- **单文件与总量限制**：在解码 base64 后检查真实字节大小；超限仅返回元信息，不写盘、不提供下载。
+- **文件名清洗**：取 basename、去除路径分隔符/控制字符/`..`/非法字符并限长；落盘名为 `<id>__<清洗后的文件名>`，冲突时追加 `_1`、`_2` 后缀，不覆盖已有文件；所有写入严格限制在输出根目录内。
+- **下载防护**：仅允许下载已在索引中登记且 `stored: true` 的附件；校验 id、文件名、真实路径，拒绝目录穿越、路径分隔符、非法编码与符号链接逃逸。
+- **非法输入**：非法 base64、缺失内容、非对象条目会安全跳过或标记拒绝，不会使进程崩溃。
+- 元信息响应不包含内联 base64；输出目录下的 `.attachments-index.json` 仅用于跨重启解析已登记附件。
+
+#### 下载接口与示例
+
+```http
+GET /attachments/<id>/<encodedFilename>
+Authorization: Bearer <token>
+```
+
+- 与 daemon 同一端口 `127.0.0.1:18765`，通过现有 Tailscale Serve `8443` 自动可达，无需修改 ACL。
+- 带正确 Bearer：`200`，返回文件字节，响应头含正确的 `Content-Type`、`Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`、`X-Content-Type-Options: nosniff`。
+- 无认证或错误 token：`401`；附件不存在、未登记、文件名不匹配或越界：`404`。
+- 示例（从 `auth.json` 读取 token，切勿打印到终端或日志）：
+
+```bash
+export TOKEN="$(node -e "const a=require(process.env.HOME+'/.gemini-web-bridge/auth.json');process.stdout.write(a.token)")"
+# 使用返回元信息中的 downloadPath / downloadUrl，例如：
+curl -fL -H "Authorization: Bearer $TOKEN" \
+  "https://your-mac.tailnet.ts.net:8443/attachments/att_xxxxxxxxxxxxxxxx/report.pdf" \
+  -o report.pdf
+unset TOKEN
+```
 
 ## 安全说明
 

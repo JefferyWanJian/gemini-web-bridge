@@ -1,3 +1,4 @@
+import type { AttachmentDescriptor } from '../shared/attachments';
 import {
   BridgeCommand,
   LIMITS,
@@ -335,8 +336,24 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           return { ok: false, error: 'Untrusted Gemini sender tab' };
         }
         const modelLabel = active.modelLabel;
-        const res = await store.completeTask(message.payload.taskId, message.payload.finalText);
-        localBridge.notifyDone(message.payload.taskId, message.payload.finalText, modelLabel);
+        const attachments = Array.isArray(message.payload.attachments)
+          ? message.payload.attachments
+          : [];
+        const attachmentDescriptors: AttachmentDescriptor[] = attachments.map((item) => ({
+          filename: item.filename,
+          mimeType: item.mimeType,
+          size: item.size,
+          ...(item.kind ? { kind: item.kind } : {}),
+          ...(item.source ? { source: item.source } : {}),
+          ...(typeof item.responseIndex === 'number' ? { responseIndex: item.responseIndex } : {}),
+          ...(typeof item.order === 'number' ? { order: item.order } : {})
+        }));
+        const res = await store.completeTask(
+          message.payload.taskId,
+          message.payload.finalText,
+          attachmentDescriptors
+        );
+        localBridge.notifyDone(message.payload.taskId, message.payload.finalText, modelLabel, attachments);
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);
         }

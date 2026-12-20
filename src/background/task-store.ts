@@ -1,3 +1,4 @@
+import type { AttachmentDescriptor } from '../shared/attachments';
 import {
   BridgeErrorCode,
   GeminiWindowMode,
@@ -233,19 +234,29 @@ export class SessionTaskStore {
     return { state: this.getSnapshot(), nextToRun };
   }
 
-  completeTask(taskId: string, finalText: string, nowMs: number = Date.now()): Promise<TransitionResult> {
+  completeTask(
+    taskId: string,
+    finalText: string,
+    attachmentsOrNow?: AttachmentDescriptor[] | number,
+    nowMs: number = Date.now()
+  ): Promise<TransitionResult> {
     return this.runExclusive(async () => {
       await this.ensureLoadedUnlocked();
       const active = this.state.activeTask;
       if (!active || active.taskId !== taskId || active.status !== 'running') {
         return { state: this.getSnapshot(), nextToRun: null };
       }
+      const attachments = Array.isArray(attachmentsOrNow) ? attachmentsOrNow : undefined;
+      const effectiveNow = typeof attachmentsOrNow === 'number' ? attachmentsOrNow : nowMs;
       active.status = 'completed';
       active.finalText = finalText;
       active.latestChunk = finalText;
+      if (attachments && attachments.length > 0) {
+        active.attachments = attachments;
+      }
       this.state.lastCompletedTask = structuredClone(active);
 
-      const nextToRun = this.promoteNextUnlocked(nowMs);
+      const nextToRun = this.promoteNextUnlocked(effectiveNow);
       await this.persistUnlocked();
       return { state: this.getSnapshot(), nextToRun };
     });

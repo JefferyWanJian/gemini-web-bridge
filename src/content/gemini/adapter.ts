@@ -1,5 +1,11 @@
 import { GEMINI_SELECTORS, queryAllStrict, queryStrict } from '../../shared/selectors';
 import { BridgeErrorCode, LIMITS } from '../../shared/types';
+import { AttachmentPayload } from '../../shared/attachments';
+import {
+  AttachmentExtractionOptions,
+  extractAttachmentsFromResponse,
+  resolveAssistantResponseRoot
+} from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
 import { injectTextAndVerify, randomDelayMs, reliableClick } from './human-sim';
 
@@ -16,6 +22,8 @@ export interface SendAndStreamOptions {
   newChat: boolean;
   onModelDetected?: (modelLabel: string) => void;
   onDelta: (cleanMarkdown: string) => void;
+  onAttachments?: (attachments: AttachmentPayload[]) => void;
+  attachmentExtraction?: AttachmentExtractionOptions;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -232,7 +240,27 @@ export class GeminiAdapter {
 
         if (stopGoneLongEnough && textStableLongEnough && actionBarPresent) {
           cleanup();
-          resolve(lastText);
+          const msgs = this.getAssistantMessages();
+          const latest = msgs[msgs.length - 1];
+          const finish = (attachments: AttachmentPayload[]) => {
+            try {
+              opts.onAttachments?.(attachments);
+            } catch {
+              // Listener errors must not lose the text response.
+            }
+            resolve(lastText);
+          };
+          if (!latest) {
+            finish([]);
+            return;
+          }
+          const responseRoot = resolveAssistantResponseRoot(latest);
+          void extractAttachmentsFromResponse(responseRoot, {
+            ...opts.attachmentExtraction,
+            responseIndex: msgs.length - 1
+          })
+            .then((attachments) => finish(attachments))
+            .catch(() => finish([]));
         }
       };
 

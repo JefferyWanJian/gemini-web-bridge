@@ -24,3 +24,6 @@ auth.json
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Packaged release artifacts
+GeminiWebBridge-release/

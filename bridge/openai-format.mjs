@@ -73,8 +73,18 @@ export function formatOpenAIMessagesToPrompt(messages) {
     .join('\n\n');
 }
 
-export function buildChatCompletionResponse({ id, model, content, created = Math.floor(Date.now() / 1000) }) {
-  return {
+export function buildChatCompletionResponse({
+  id,
+  model,
+  content,
+  created = Math.floor(Date.now() / 1000),
+  attachments
+}) {
+  const message = {
+    role: 'assistant',
+    content
+  };
+  const response = {
     id,
     object: 'chat.completion',
     created,
@@ -82,10 +92,7 @@ export function buildChatCompletionResponse({ id, model, content, created = Math
     choices: [
       {
         index: 0,
-        message: {
-          role: 'assistant',
-          content
-        },
+        message,
         finish_reason: 'stop'
       }
     ],
@@ -95,6 +102,13 @@ export function buildChatCompletionResponse({ id, model, content, created = Math
       total_tokens: 0
     }
   };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    // Explicit, non-standard extension so OpenAI-compatible clients keep
+    // reading message.content unchanged while callers can discover files.
+    message.attachments = attachments;
+    response.attachments = attachments;
+  }
+  return response;
 }
 
 export function buildChatCompletionChunk({
@@ -102,9 +116,10 @@ export function buildChatCompletionChunk({
   model,
   delta,
   finishReason = null,
-  created = Math.floor(Date.now() / 1000)
+  created = Math.floor(Date.now() / 1000),
+  attachments
 }) {
-  return {
+  const chunk = {
     id,
     object: 'chat.completion.chunk',
     created,
@@ -117,6 +132,10 @@ export function buildChatCompletionChunk({
       }
     ]
   };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    chunk.attachments = attachments;
+  }
+  return chunk;
 }
 
 export function computeIncrementalDelta(previousText, nextText) {
