@@ -559,3 +559,143 @@ it('pins three connector paths independently of body fields and passes model req
     rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+it('maps split task error codes to HTTP statuses and emits sanitized failure logs', async () => {
+  const expectedStatuses: Array<[string, number]> = [
+    ['TIMEOUT', 504],
+    ['PAGE_UNRESPONSIVE', 504],
+    ['EXTENSION_NO_ACK', 504],
+    ['CANCELLED', 499],
+    ['SECRET_DETECTED', 400],
+    ['MODEL_SWITCH_UNSUPPORTED', 422],
+    ['MODEL_SWITCH_FAILED', 502],
+    ['PAGE_BUSY', 409],
+    ['DRAFT_PRESENT', 409],
+    ['AUTH_REQUIRED', 503],
+    ['GEMINI_BLOCKED', 503],
+    ['INPUT_NOT_READY', 503],
+    ['GEMINI_ERROR_BANNER', 502],
+    ['GEMINI_RATE_LIMITED', 502],
+    ['CONVERSATION_HISTORY_MISSING', 502],
+    ['CONVERSATION_MISMATCH', 502],
+    ['CONVERSATION_NOT_FOUND', 502],
+    ['CONVERSATION_NAVIGATION_FAILED', 502],
+    ['POST_SUBMIT_VERIFY_FAILED', 502],
+    ['INJECT_VERIFY_FAILED', 502],
+    ['SELECTOR_FAILED', 502],
+    ['GEMINI_TAB_CLOSED', 502],
+    ['TAB_NAVIGATED', 502],
+    ['ATTACHMENT_FAILED', 502],
+    ['INTERNAL_ERROR', 502],
+    ['UNKNOWN_FUTURE_CODE', 502]
+  ];
+  for (const [code, status] of expectedStatuses) {
+    expect(daemonMod.mapTaskErrorStatus(code)).toBe(status);
+  }
+
+  const logs: string[] = [];
+  const token = 'SECRET_BEARER_TOKEN_XYZ';
+  const targetId = '2ea905a6947d9480';
+  const daemon = daemonMod.createBridgeDaemon({
+    ephemeral: true,
+    token,
+    minIntervalMs: 0,
+    logger: (line: string) => logs.push(line)
+  });
+  activeDaemons.push(daemon);
+  let currentCode = 'PAGE_BUSY';
+  const ws = createMockExtensionSocket((send, { requestId }) => {
+    send({ type: 'TASK_ACCEPTED', requestId, taskId: 'task_diag_1' });
+    send({
+      type: 'TASK_ERROR',
+      requestId,
+      taskId: 'task_diag_1',
+      code: currentCode,
+      message: '页面忙或输入未就绪',
+      diagnostics: {
+        stage: 'wait_ready',
+        reason: currentCode === 'PAGE_BUSY' ? 'stop_button_visible' : 'input_disabled',
+        expectedId: targetId,
+        expectedAccountIndex: 0,
+        actualOrigin: 'https://user:pass@gemini.google.com/app?token=SECRET_Q#SECRET_H',
+        actualPath: `/app/${targetId}?token=SECRET_Q#SECRET_H`,
+        hasQuery: true,
+        hasHash: true,
+        hasStopButton: currentCode === 'PAGE_BUSY',
+        inputDisabled: currentCode === 'INPUT_NOT_READY',
+        prompt: 'SECRET_PROMPT_VALUE',
+        draft: 'SECRET_DRAFT_VALUE',
+        bannerText: 'SECRET_BANNER_VALUE',
+        cookie: 'SECRET_COOKIE_VALUE'
+      }
+    });
+  });
+  daemon.attachExtensionSocket(ws);
+  ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
+  const invoke = createInMemoryHttpCall(daemon);
+
+  const busyRes = await invoke('/bridge/ask', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ prompt: 'SECRET_PROMPT_VALUE', conversation: targetId })
+  });
+  expect(busyRes.status).toBe(409);
+  const busyJson = await busyRes.json();
+  expect(busyJson).toMatchObject({
+    ok: false,
+    code: 'PAGE_BUSY',
+    diagnostics: {
+      stage: 'wait_ready',
+      reason: 'stop_button_visible',
+      expectedId: targetId,
+      actualOrigin: 'https://gemini.google.com',
+      actualPath: `/app/${targetId}`,
+      hasQuery: true,
+      hasHash: true,
+      hasStopButton: true
+    }
+  });
+
+  currentCode = 'INPUT_NOT_READY';
+  const inputRes = await invoke('/bridge/ask', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ prompt: 'SECRET_PROMPT_VALUE', conversation: targetId })
+  });
+  expect(inputRes.status).toBe(503);
+
+  expect(logs.length).toBe(2);
+  const firstLog = logs[0] ?? '';
+  expect(firstLog).toContain('[GeminiWebBridge] request_failed ');
+  const parsed = JSON.parse(firstLog.slice('[GeminiWebBridge] request_failed '.length));
+  expect(parsed).toMatchObject({
+    event: 'request_failed',
+    taskId: 'task_diag_1',
+    route: { id: targetId, accountIndex: 0, taskName: null },
+    code: 'PAGE_BUSY',
+    httpStatus: 409,
+    diagnostics: {
+      stage: 'wait_ready',
+      reason: 'stop_button_visible',
+      expectedId: targetId,
+      actualOrigin: 'https://gemini.google.com',
+      actualPath: `/app/${targetId}`,
+      hasQuery: true,
+      hasHash: true,
+      hasStopButton: true
+    }
+  });
+  const combined = JSON.stringify(busyJson) + '\n' + logs.join('\n');
+  for (const secret of [
+    'SECRET_PROMPT_VALUE',
+    'SECRET_DRAFT_VALUE',
+    'SECRET_BANNER_VALUE',
+    'SECRET_COOKIE_VALUE',
+    'SECRET_Q',
+    'SECRET_H',
+    'SECRET_BEARER_TOKEN_XYZ',
+    'user:pass'
+  ]) {
+    expect(combined).not.toContain(secret);
+  }
+});

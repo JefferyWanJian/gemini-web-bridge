@@ -24,6 +24,143 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 
+export const TASK_ERROR_STATUS_MAP = Object.freeze({
+  TIMEOUT: 504,
+  PAGE_UNRESPONSIVE: 504,
+  EXTENSION_NO_ACK: 504,
+  CANCELLED: 499,
+  SECRET_DETECTED: 400,
+  MODEL_SWITCH_UNSUPPORTED: 422,
+  MODEL_SWITCH_FAILED: 502,
+  PAGE_BUSY: 409,
+  DRAFT_PRESENT: 409,
+  AUTH_REQUIRED: 503,
+  GEMINI_BLOCKED: 503,
+  INPUT_NOT_READY: 503,
+  GEMINI_ERROR_BANNER: 502,
+  GEMINI_RATE_LIMITED: 502,
+  CONVERSATION_HISTORY_MISSING: 502,
+  CONVERSATION_MISMATCH: 502,
+  CONVERSATION_NOT_FOUND: 502,
+  CONVERSATION_NAVIGATION_FAILED: 502,
+  POST_SUBMIT_VERIFY_FAILED: 502,
+  INJECT_VERIFY_FAILED: 502,
+  SELECTOR_FAILED: 502,
+  GEMINI_TAB_CLOSED: 502,
+  TAB_NAVIGATED: 502,
+  ATTACHMENT_FAILED: 502,
+  INTERNAL_ERROR: 502
+});
+
+export function mapTaskErrorStatus(code) {
+  if (typeof code === 'string' && Object.hasOwn(TASK_ERROR_STATUS_MAP, code)) {
+    return TASK_ERROR_STATUS_MAP[code];
+  }
+  return 502;
+}
+
+const SAFE_DIAGNOSTIC_KEYS = new Set([
+  'stage',
+  'reason',
+  'expectedId',
+  'expectedAccountIndex',
+  'actualOrigin',
+  'actualPath',
+  'hasQuery',
+  'hasHash',
+  'hasPendingUrl',
+  'tabStatus',
+  'urlMatched',
+  'actualIdMatched',
+  'inputCount',
+  'inputDisabled',
+  'hasStopButton',
+  'authState',
+  'hasVisibleErrorBanner',
+  'assistantMessageCount',
+  'userQueryCount',
+  'hasDraft',
+  'draftMatches',
+  'promptMatches',
+  'sendButtonPresent',
+  'sendButtonDisabled',
+  'modelButtonCount',
+  'modelButtonDisabled',
+  'menuFound',
+  'menuItemCount',
+  'menuItemDisabled',
+  'selected',
+  'accepted',
+  'chunksReceived',
+  'elapsedMs',
+  'lastChunkAgeMs',
+  'extensionHealthy',
+  'responseStarted',
+  'assistantDelta',
+  'lastTextLength',
+  'hasMedia',
+  'stopVisible',
+  'actionBarPresent'
+]);
+
+function sanitizeDiagnosticOrigin(value) {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+    return parsed.protocol;
+  } catch {
+    return /^[a-z][a-z0-9+.-]*:$/i.test(value) ? value : null;
+  }
+}
+
+function sanitizeDiagnosticPath(value) {
+  if (typeof value !== 'string' || !value) return null;
+  const cut = value.split(/[?#]/, 1)[0];
+  if (!cut || cut.includes('@')) return null;
+  return cut.slice(0, 128);
+}
+
+export function sanitizeDiagnosticsForLog(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const key of Object.keys(raw)) {
+    if (!SAFE_DIAGNOSTIC_KEYS.has(key)) continue;
+    const val = raw[key];
+    if (val === null || typeof val === 'boolean') {
+      out[key] = val;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      out[key] = val;
+    } else if (typeof val === 'string') {
+      if (key === 'actualOrigin') {
+        out[key] = sanitizeDiagnosticOrigin(val);
+      } else if (key === 'actualPath') {
+        out[key] = sanitizeDiagnosticPath(val);
+      } else {
+        const stripped = val.split(/[?#]/, 1)[0];
+        out[key] = stripped.slice(0, 128);
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const CONVERSATION_ID_RE = /^[a-f0-9]{16}$/;
+
+function sanitizeRouteForLog(entry) {
+  const rawId = entry?.binding?.id ?? entry?.route?.id ?? null;
+  const id = typeof rawId === 'string' && CONVERSATION_ID_RE.test(rawId) ? rawId : null;
+  const rawAccount = entry?.binding?.accountIndex ?? entry?.route?.account ?? entry?.route?.accountIndex ?? 0;
+  const accountIndex = Number.isInteger(rawAccount) && rawAccount >= 0 ? rawAccount : 0;
+  const taskName =
+    typeof entry?.route?.name === 'string' && entry.route.name.trim()
+      ? entry.route.name.trim().slice(0, 128)
+      : null;
+  return { id, accountIndex, taskName };
+}
+
 function positiveNumber(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
 }
@@ -108,6 +245,7 @@ export function createBridgeDaemon(options = {}) {
   const heartbeatTimeoutMs = positiveNumber(options.heartbeatTimeoutMs, DEFAULT_HEARTBEAT_TIMEOUT_MS);
   const acceptTimeoutMs = positiveNumber(options.acceptTimeoutMs, DEFAULT_ACCEPT_TIMEOUT_MS);
   const minRequestTimeoutMs = positiveNumber(options.minRequestTimeoutMs, 5_000);
+  const logger = typeof options.logger === 'function' ? options.logger : (line) => console.error(line);
   const startedAt = Date.now();
 
   let extensionWs = null;
@@ -143,7 +281,26 @@ export function createBridgeDaemon(options = {}) {
     if (outcome.ok) {
       current.resolve(outcome);
     } else {
-      current.reject(outcome.error);
+      const err = outcome.error;
+      const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
+      const httpStatus = Number.isInteger(err?.statusCode) ? err.statusCode : mapTaskErrorStatus(code);
+      const diagnostics = sanitizeDiagnosticsForLog(err?.diagnostics);
+      const record = {
+        ts: new Date().toISOString(),
+        event: 'request_failed',
+        requestId: current.requestId,
+        taskId: typeof current.taskId === 'string' ? current.taskId : null,
+        route: sanitizeRouteForLog(current),
+        code,
+        httpStatus,
+        ...(diagnostics ? { diagnostics } : {})
+      };
+      try {
+        logger(`[GeminiWebBridge] request_failed ${JSON.stringify(record)}`);
+      } catch {
+        // Logging failures must not break request settlement.
+      }
+      current.reject(err);
     }
     scheduleNextDispatch();
   }
@@ -458,6 +615,9 @@ export function createBridgeDaemon(options = {}) {
       case 'TASK_ACCEPTED':
         if (activeRequest && activeRequest.requestId === msg.requestId) {
           activeRequest.accepted = true;
+          if (typeof msg.taskId === 'string') {
+            activeRequest.taskId = msg.taskId;
+          }
           if (activeRequest.acceptTimer) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
@@ -531,18 +691,20 @@ export function createBridgeDaemon(options = {}) {
 
       case 'TASK_ERROR':
         if (activeRequest && activeRequest.requestId === msg.requestId) {
+          if (typeof msg.taskId === 'string') {
+            activeRequest.taskId = msg.taskId;
+          }
           if (activeRequest.acceptTimer) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
           }
-          const statusCode =
-            msg.code === 'TIMEOUT' || msg.code === 'PAGE_UNRESPONSIVE' ? 504 : 502;
+          const code = typeof msg.code === 'string' && msg.code ? msg.code : 'INTERNAL_ERROR';
+          const statusCode = mapTaskErrorStatus(code);
+          const diagnostics = sanitizeDiagnosticsForLog(msg.diagnostics);
           const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
             statusCode,
-            code: msg.code || 'INTERNAL_ERROR',
-            ...(msg.diagnostics && typeof msg.diagnostics === 'object'
-              ? { diagnostics: msg.diagnostics }
-              : {})
+            code,
+            ...(diagnostics ? { diagnostics } : {})
           });
           finishActiveRequest({ ok: false, error: err });
         }

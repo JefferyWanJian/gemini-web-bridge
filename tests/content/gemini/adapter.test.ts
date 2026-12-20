@@ -500,7 +500,12 @@ describe('fixed Gemini page identity', () => {
     expect(click).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['redirect', 'missing history', 'wrong account', 'draft'])('does not click on %s', async reason => {
+  it.each([
+    ['redirect', 'CONVERSATION_MISMATCH', { stage: 'pre_submit', reason: 'conversation_id_mismatch', urlMatched: false }],
+    ['missing history', 'CONVERSATION_HISTORY_MISSING', { stage: 'wait_ready', reason: 'conversation_history_empty', assistantMessageCount: 0 }],
+    ['wrong account', 'CONVERSATION_MISMATCH', { stage: 'wait_ready', reason: 'unexpected_url', urlMatched: false }],
+    ['draft', 'DRAFT_PRESENT', { stage: 'pre_inject', reason: 'draft_present', hasDraft: true, draftMatches: false }]
+  ] as const)('does not click on %s', async (reason, expectedCode, expectedDiag) => {
     const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
     let url = base + '/' + id;
     if (reason === 'wrong account') url = url.replace('/app', '/u/2/app');
@@ -509,11 +514,107 @@ describe('fixed Gemini page identity', () => {
     const click = vi.fn();
     doc.querySelector('.send-button')!.addEventListener('click', click);
     const result = new GeminiAdapter(doc, () => url).sendAndStream('hello', options());
-    const check = expect(result).rejects.toMatchObject({ code: 'CONVERSATION_NOT_FOUND' });
+    const check = expect(result).rejects.toMatchObject({
+      code: expectedCode,
+      diagnostics: expectedDiag
+    });
     if (reason === 'redirect') url = base;
     await vi.advanceTimersByTimeAsync(11000);
     await check;
     expect(click).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['input_missing', 'INPUT_NOT_READY', 'input_missing', (doc: Document) => {
+      doc.querySelector('.ql-editor')!.remove();
+    }],
+    ['input_disabled', 'INPUT_NOT_READY', 'input_disabled', (doc: Document) => {
+      doc.querySelector('.ql-editor')!.setAttribute('aria-disabled', 'true');
+    }],
+    ['input_not_unique', 'INPUT_NOT_READY', 'input_not_unique', (doc: Document) => {
+      const clone = doc.querySelector('.ql-editor')!.cloneNode(true);
+      doc.querySelector('rich-textarea')!.append(clone);
+    }],
+    ['stop_button_visible', 'PAGE_BUSY', 'stop_button_visible', (doc: Document) => {
+      const stop = doc.createElement('button');
+      stop.className = 'stop-button';
+      stop.setAttribute('aria-label', 'Stop response');
+      stop.textContent = 'Stop';
+      doc.body.append(stop);
+    }],
+    ['visible_error_banner', 'GEMINI_ERROR_BANNER', 'visible_error_banner', (doc: Document) => {
+      const banner = doc.createElement('div');
+      banner.setAttribute('role', 'alert');
+      banner.textContent = 'SECRET_BANNER_VALUE';
+      doc.body.append(banner);
+    }]
+  ] as const)('classifies 10s readiness failure %s with safe diagnostics', async (_name, expectedCode, expectedReason, mutate) => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    mutate(doc);
+    const url = base + '/' + id;
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('SECRET_PROMPT_VALUE', options());
+    const caught = result.then(() => null, (err: unknown) => err as { code?: string; message?: string; diagnostics?: Record<string, unknown> });
+    await vi.advanceTimersByTimeAsync(11000);
+    const err = await caught;
+    expect(err?.code).toBe(expectedCode);
+    expect(err?.diagnostics?.reason).toBe(expectedReason);
+    const serialized = JSON.stringify(err?.diagnostics ?? {});
+    expect(serialized).not.toContain('SECRET_PROMPT_VALUE');
+    expect(serialized).not.toContain('SECRET_BANNER_VALUE');
+    expect(err?.message ?? '').not.toContain('SECRET_PROMPT_VALUE');
+    expect(err?.message ?? '').not.toContain('SECRET_BANNER_VALUE');
+  });
+
+  it('redacts prompt, draft, query and hash secrets from mismatch diagnostics', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('.ql-editor')!.textContent = 'SECRET_DRAFT_VALUE';
+    const url = `${base.replace('/app', '/u/1/app')}/${id}?token=SECRET_Q#SECRET_H`;
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('SECRET_PROMPT_VALUE', options());
+    const caught = result.then(() => null, (err: unknown) => err as { code?: string; message?: string; diagnostics?: Record<string, unknown> });
+    await vi.advanceTimersByTimeAsync(50);
+    const err = await caught;
+    expect(err?.code).toBe('CONVERSATION_MISMATCH');
+    expect(err?.diagnostics).toMatchObject({
+      stage: 'wait_ready',
+      reason: 'unexpected_url',
+      expectedId: id,
+      expectedAccountIndex: 0,
+      actualOrigin: 'https://gemini.google.com',
+      actualPath: `/u/1/app/${id}`,
+      hasQuery: true,
+      hasHash: true,
+      urlMatched: false,
+      hasDraft: true,
+      draftMatches: false
+    });
+    const combined = `${err?.message ?? ''}\n${JSON.stringify(err?.diagnostics ?? {})}`;
+    for (const secret of ['SECRET_PROMPT_VALUE', 'SECRET_DRAFT_VALUE', 'SECRET_Q', 'SECRET_H', 'token=']) {
+      expect(combined).not.toContain(secret);
+    }
+  });
+
+  it('rejects with INJECT_VERIFY_FAILED when input text mutates before submit', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const url = base + '/' + id;
+    const opts = options();
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('SECRET_PROMPT_VALUE', {
+      ...opts,
+      humanDelayRange: [20, 20]
+    });
+    const caught = result.then(() => null, (err: unknown) => err as { code?: string; message?: string; diagnostics?: Record<string, unknown> });
+    await vi.advanceTimersByTimeAsync(5);
+    doc.querySelector('.ql-editor')!.textContent = 'SECRET_DRAFT_VALUE';
+    await vi.advanceTimersByTimeAsync(50);
+    const err = await caught;
+    expect(err?.code).toBe('INJECT_VERIFY_FAILED');
+    expect(err?.diagnostics).toMatchObject({
+      stage: 'pre_submit',
+      reason: 'prompt_text_mismatch',
+      draftMatches: false
+    });
+    const combined = `${err?.message ?? ''}\n${JSON.stringify(err?.diagnostics ?? {})}`;
+    expect(combined).not.toContain('SECRET_PROMPT_VALUE');
+    expect(combined).not.toContain('SECRET_DRAFT_VALUE');
   });
 
   it('binds a new conversation when user-query includes screen-reader prefix and .query-text-line', async () => {
@@ -629,7 +730,10 @@ describe('fixed Gemini page identity', () => {
 
     const opts = options();
     const result = adapter.sendAndStream('我发送的问题', { ...opts, route: { id: null, accountIndex: 0 } });
-    const check = expect(result).rejects.toMatchObject({ code: 'CONVERSATION_NOT_FOUND' });
+    const check = expect(result).rejects.toMatchObject({
+      code: 'POST_SUBMIT_VERIFY_FAILED',
+      diagnostics: { stage: 'post_submit', reason: 'user_query_mismatch', userQueryCount: 1, promptMatches: false }
+    });
     await vi.advanceTimersByTimeAsync(100);
     await check;
     expect(opts.onConversation).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { pageId, type GeminiRoute } from '../shared/conversation';
+import { pageId, sanitizeUrl, type GeminiRoute } from '../shared/conversation';
 
 export interface TabWaitApis {
   get: typeof chrome.tabs.get;
@@ -24,35 +24,7 @@ export type NavigationError = Error & {
   diagnostics: NavigationDiagnostics;
 };
 
-export function sanitizeTabUrl(url: string | undefined | null): {
-  actualOrigin: string | null;
-  actualPath: string | null;
-  hasQuery: boolean;
-  hasHash: boolean;
-} {
-  if (typeof url !== 'string' || !url) {
-    return { actualOrigin: null, actualPath: null, hasQuery: false, hasHash: false };
-  }
-  const hashIdx = url.indexOf('#');
-  const beforeHash = hashIdx === -1 ? url : url.slice(0, hashIdx);
-  try {
-    const parsed = new URL(url);
-    const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    return {
-      actualOrigin: isHttp ? parsed.origin : parsed.protocol,
-      actualPath: isHttp ? parsed.pathname || null : null,
-      hasQuery: parsed.search.length > 0 || beforeHash.includes('?'),
-      hasHash: parsed.hash.length > 0 || hashIdx !== -1
-    };
-  } catch {
-    return {
-      actualOrigin: null,
-      actualPath: null,
-      hasQuery: beforeHash.includes('?'),
-      hasHash: hashIdx !== -1
-    };
-  }
-}
+export { sanitizeUrl as sanitizeTabUrl };
 
 export function buildNavigationDiagnostics(
   expectedRoute: GeminiRoute,
@@ -63,7 +35,7 @@ export function buildNavigationDiagnostics(
     stage,
     expectedId: expectedRoute.id,
     expectedAccountIndex: expectedRoute.accountIndex,
-    ...sanitizeTabUrl(tab?.url),
+    ...sanitizeUrl(tab?.url),
     hasPendingUrl: Boolean(tab?.pendingUrl),
     tabStatus: typeof tab?.status === 'string' ? tab.status : null
   };
