@@ -21,6 +21,7 @@ export interface LocalBridgeHandlers {
     requestId: string;
     prompt: string;
     targetId: string | null;
+    switchModel?: 'helium' | 'neon';
     newChat: boolean;
     accountIndex?: number | null;
     preferPopup?: boolean;
@@ -225,8 +226,8 @@ export class LocalBridgeClient {
         this.reconnectAttempt = 0;
         this.lastDaemonSeenAt = Date.now();
         this.lastPingAt = 0;
-        const version = chrome.runtime.getManifest?.().version ?? '1.2.0';
-        this.send({ type: 'HELLO', fixedConversations: true, extensionVersion: version });
+        const version = chrome.runtime.getManifest?.().version ?? '1.2.1';
+        this.send({ type: 'HELLO', fixedConversations: true, fixedModelSwitch: true, extensionVersion: version });
         this.sendStatusReport();
       });
 
@@ -346,6 +347,7 @@ export class LocalBridgeClient {
             requestId: msg.requestId,
             prompt: msg.prompt,
             targetId: msg.targetId,
+            switchModel: msg.switchModel,
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
             preferPopup: msg.preferPopup
@@ -437,10 +439,22 @@ export class LocalBridgeClient {
     this.sendStatusReport();
   }
 
-  notifyError(taskId: string, code: BridgeErrorCode, message: string): void {
+  notifyError(
+    taskId: string,
+    code: BridgeErrorCode,
+    message: string,
+    diagnostics?: Record<string, unknown>
+  ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) return;
-    this.send({ type: 'TASK_ERROR', requestId, taskId, code, message });
+    this.send({
+      type: 'TASK_ERROR',
+      requestId,
+      taskId,
+      code,
+      message,
+      ...(diagnostics ? { diagnostics } : {})
+    });
     this.sendStatusReport();
   }
 

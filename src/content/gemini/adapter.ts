@@ -1,9 +1,10 @@
-import { GEMINI_SELECTORS, queryAllStrict, queryStrict } from '../../shared/selectors';
+import { GEMINI_SELECTORS, isElementVisible, queryAllStrict, queryStrict } from '../../shared/selectors';
 import { BridgeErrorCode, LIMITS } from '../../shared/types';
 import { AttachmentPayload } from '../../shared/attachments';
 import {
   AttachmentExtractionOptions,
   extractAttachmentsFromResponse,
+  getAssistantResponseRoots,
   resolveAssistantResponseRoot
 } from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
@@ -12,10 +13,16 @@ import { isButtonEnabled, readInputText, injectTextAndVerify, randomDelayMs, rel
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
+  readonly diagnostics?: Record<string, unknown>;
 
-  constructor(code: BridgeErrorCode, message: string) {
+  constructor(
+    code: BridgeErrorCode,
+    message: string,
+    diagnostics?: Record<string, unknown>
+  ) {
     super(message);
     this.code = code;
+    if (diagnostics) this.diagnostics = diagnostics;
   }
 }
 
@@ -28,6 +35,7 @@ export interface SendAndStreamOptions {
   onAttachments?: (attachments: AttachmentPayload[]) => void;
   onAttachmentError?: (message: string) => void;
   attachmentExtraction?: AttachmentExtractionOptions;
+  attachmentTimeoutMs?: number;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -67,11 +75,84 @@ export class GeminiAdapter {
     return (hit?.element.textContent ?? '').trim() || 'Gemini Web';
   }
 
+  private modelButton(): HTMLElement | undefined {
+    const buttons = Array.from(this.doc.querySelectorAll<HTMLElement>(
+      'bard-mode-switcher button, button[data-test-id="bard-mode-menu-button"]'
+    )).filter(isElementVisible);
+    return buttons.length === 1 ? buttons[0] : undefined;
+  }
+
+  private matchesModel(element: HTMLElement | undefined, model: 'helium' | 'neon'): boolean {
+    if (!element) return false;
+    const label = (element.textContent || element.getAttribute('aria-label') || '').trim();
+    return model === 'helium' ? /^(?:氦|helium)$/i.test(label) : /^neon$/i.test(label);
+  }
+
+  private async selectModel(route: GeminiRoute, signal: AbortSignal): Promise<void> {
+    const model = route.switchModel;
+    if (!model) return;
+    const unsupported = () => new GeminiAdapterError('MODEL_SWITCH_UNSUPPORTED', '无法唯一确认模型菜单或目标选项');
+    const verify = () => {
+      if (signal.aborted) throw new GeminiAdapterError('CANCELLED', '任务已取消');
+      if (!route.id || pageId(this.getUrl(), route.accountIndex) !== route.id ||
+          !this.getAssistantMessages().length || this.isStopButtonVisible()) {
+        throw new GeminiAdapterError('CONVERSATION_NAVIGATION_FAILED', '切换模型时对话发生变化');
+      }
+    };
+    verify();
+    const button = this.modelButton();
+    if (!button || !isButtonEnabled(button)) throw unsupported();
+    if (this.matchesModel(button, model)) return;
+    if (button.getAttribute('aria-expanded') !== 'true') reliableClick(button);
+    const deadline = Date.now() + 3000;
+    let selected = false;
+    while (Date.now() < deadline) {
+      await sleep(100, signal);
+      verify();
+      if (selected) {
+        if (this.matchesModel(this.modelButton(), model)) return;
+        continue;
+      }
+      const controls = button.getAttribute('aria-controls') || button.getAttribute('aria-owns');
+      const menu = controls && this.doc.getElementById(controls);
+      if (!menu || !isElementVisible(menu)) continue;
+      const items = Array.from(menu.querySelectorAll<HTMLElement>(
+        '[role="menuitem"], [role="menuitemradio"], [role="option"]'
+      )).filter(item => isElementVisible(item) && this.matchesModel(item, model));
+      if (!items.length) continue;
+      const item = items[0];
+      if (items.length !== 1 || !item || !isButtonEnabled(item) || item.closest('a')) throw unsupported();
+      reliableClick(item);
+      selected = true;
+    }
+    if (!selected) throw unsupported();
+    throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '模型选择后未能确认当前模型');
+  }
+
   private getAssistantMessages(): HTMLElement[] {
-    const hit = queryAllStrict<HTMLElement>(this.doc, GEMINI_SELECTORS.assistantMessages, {
-      requireVisible: true
+    // A previous text turn must not hide a later image-only turn without message-content.
+    return getAssistantResponseRoots(this.doc).map(root =>
+      root.querySelector<HTMLElement>('message-content, .markdown') ?? root
+    );
+  }
+
+  private getResponseMediaSignature(messageEl: HTMLElement): string {
+    const parts: string[] = [];
+    const root = resolveAssistantResponseRoot(messageEl);
+    root.querySelectorAll('img[src]').forEach((img) => {
+      parts.push(`img:${img.getAttribute('src') ?? ''}`);
     });
-    return hit ? hit.elements : [];
+    root
+      .querySelectorAll(
+        'generated-image, canvas-panel, canvas-document, canvas-output, generated-canvas, canvas-editor, [data-canvas-content], a[download]'
+      )
+      .forEach((node) => {
+        const tag = node.tagName.toLowerCase();
+        const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const href = node.getAttribute('href') ?? '';
+        parts.push(`${tag}:${href}:${text}`);
+      });
+    return parts.join('|');
   }
 
   private isStopButtonVisible(): boolean {
@@ -149,6 +230,11 @@ export class GeminiAdapter {
       }
     }
 
+    if (route?.switchModel) {
+      const input = readyInput();
+      if (!input || readInputText(input)) throw notFound();
+      await this.selectModel(route, opts.signal);
+    }
     const modelLabel = this.detectModelLabel();
     opts.onModelDetected?.(modelLabel);
 
@@ -188,6 +274,9 @@ export class GeminiAdapter {
     const normalize = (s: string) => s.replace(/\s+/g, '');
     if (route && (readyInput() !== inputHit.element || !isButtonEnabled(sendBtn) ||
         normalize(readInputText(inputHit.element)) !== normalize(prompt) || opts.signal.aborted)) throw notFound();
+    if (route?.switchModel && !this.matchesModel(this.modelButton(), route.switchModel)) {
+      throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '发送前模型已变化');
+    }
     reliableClick(sendBtn);
     let candidate: string | undefined;
     let actual: string | undefined;
@@ -214,6 +303,8 @@ export class GeminiAdapter {
     const stableMs = opts.completionStableMs ?? LIMITS.COMPLETION_STABLE_MS;
     const throttleMs = opts.throttleMs ?? LIMITS.OBSERVER_THROTTLE_MS;
     const pageResponseTimeoutMs = opts.pageResponseTimeoutMs ?? LIMITS.PAGE_RESPONSE_TIMEOUT_MS;
+    const attachmentTimeoutMs =
+      opts.attachmentTimeoutMs ?? LIMITS.ATTACHMENT_EXTRACTION_TIMEOUT_MS;
 
     return new Promise<string>((resolve, reject) => {
       let lastText = '';
@@ -222,6 +313,7 @@ export class GeminiAdapter {
       let dirty = true;
       let settled = false;
       let responseStarted = false;
+      let mediaSignature = '';
 
       const cleanup = () => {
         settled = true;
@@ -247,7 +339,9 @@ export class GeminiAdapter {
       });
       const observeRoot = this.doc.querySelector('main') ?? this.doc.body;
       if (observeRoot) {
-        observer.observe(observeRoot, { childList: true, subtree: true, characterData: true });
+        observer.observe(observeRoot, {
+          childList: true, subtree: true, characterData: true, attributeFilter: ['src', 'href']
+        });
       }
 
       const evaluate = () => {
@@ -279,9 +373,19 @@ export class GeminiAdapter {
             const latest = msgs[msgs.length - 1];
             if (latest) {
               const cleaned = extractCleanMarkdown(latest);
-              if (cleaned && cleaned !== lastText) {
+              const nextMediaSignature = this.getResponseMediaSignature(latest);
+              const textChanged = cleaned !== lastText;
+              const mediaChanged = nextMediaSignature !== mediaSignature;
+              if (textChanged) {
                 lastText = cleaned;
+              }
+              if (mediaChanged) {
+                mediaSignature = nextMediaSignature;
+              }
+              if ((textChanged && cleaned.length > 0) || mediaChanged) {
                 lastChangeAt = now;
+              }
+              if (cleaned && textChanged) {
                 opts.onDelta(cleaned);
               }
             }
@@ -300,7 +404,16 @@ export class GeminiAdapter {
           reject(
             new GeminiAdapterError(
               'PAGE_UNRESPONSIVE',
-              `Gemini 页面在发送后 ${Math.round(pageResponseTimeoutMs / 1000)}s 内未响应（页面未响应）`
+              `Gemini 页面在发送后 ${Math.round(pageResponseTimeoutMs / 1000)}s 内未响应（页面未响应）`,
+              {
+                elapsedMs: now - submittedAt,
+                responseStarted,
+                assistantDelta: this.getAssistantMessages().length - baselineMsgCount,
+                lastTextLength: lastText.length,
+                hasMedia: mediaSignature.length > 0,
+                stopVisible,
+                actionBarPresent: this.hasEndActionBar(baselineActionCount)
+              }
             )
           );
           return;
@@ -315,13 +428,15 @@ export class GeminiAdapter {
         }
 
         const stopGoneLongEnough = now - stopAbsentSince >= stableMs;
-        const textStableLongEnough = lastText.length > 0 && now - lastChangeAt >= stableMs;
+        const hasResponseContent = lastText.length > 0 || mediaSignature.length > 0;
+        const contentStableLongEnough = hasResponseContent && now - lastChangeAt >= stableMs;
         const actionBarPresent = this.hasEndActionBar(baselineActionCount);
 
-        if (stopGoneLongEnough && textStableLongEnough && actionBarPresent) {
+        if (stopGoneLongEnough && contentStableLongEnough && actionBarPresent) {
           cleanup();
           const msgs = this.getAssistantMessages();
           const latest = msgs[msgs.length - 1];
+          let attachmentSettled = false;
           const finish = (attachments: AttachmentPayload[]) => {
             try {
               opts.onAttachments?.(attachments);
@@ -331,24 +446,41 @@ export class GeminiAdapter {
             if (route && (!checkPage() || !actual)) reject(notFound());
             else resolve(lastText);
           };
+          const reportAttachmentError = (message: string) => {
+            try {
+              opts.onAttachmentError?.(message);
+            } catch {
+              // ignore callback failures
+            }
+          };
           if (!latest) {
             finish([]);
             return;
           }
           const responseRoot = resolveAssistantResponseRoot(latest);
+          const attachmentTimer = setTimeout(() => {
+            if (attachmentSettled) return;
+            attachmentSettled = true;
+            reportAttachmentError(`附件提取超时（${attachmentTimeoutMs}ms），已保留文本回复`);
+            finish([]);
+          }, attachmentTimeoutMs);
           void extractAttachmentsFromResponse(responseRoot, {
             ...opts.attachmentExtraction,
             responseIndex: msgs.length - 1
           })
-            .then((attachments) => finish(attachments))
+            .then((attachments) => {
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              finish(attachments);
+            })
             .catch((err) => {
-              try {
-                opts.onAttachmentError?.(
-                  `附件提取失败：${err instanceof Error ? err.message : String(err)}`
-                );
-              } catch {
-                // ignore callback failures
-              }
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              reportAttachmentError(
+                `附件提取失败：${err instanceof Error ? err.message : String(err)}`
+              );
               finish([]);
             });
         }

@@ -1,5 +1,6 @@
 export interface GeminiRoute {
   id: string | null;
+  switchModel?: 'helium' | 'neon';
   accountIndex: number;
   preferPopup?: boolean;
 }

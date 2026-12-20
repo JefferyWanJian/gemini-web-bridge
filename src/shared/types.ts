@@ -13,6 +13,7 @@ export const LIMITS = {
   ALARM_PERIOD_MINUTES: 0.5, // Chrome 120+ supports 30s minimum period
   COMPLETION_STABLE_MS: 2500,
   PAGE_RESPONSE_TIMEOUT_MS: 20_000,
+  ATTACHMENT_EXTRACTION_TIMEOUT_MS: 15_000,
   OBSERVER_THROTTLE_MS: 200,
   SNAPSHOT_THROTTLE_MS: 250,
   HUMAN_DELAY_MIN_MS: 1200,
@@ -22,6 +23,8 @@ export const LIMITS = {
 } as const;
 
 export type BridgeErrorCode =
+  | 'MODEL_SWITCH_UNSUPPORTED'
+  | 'MODEL_SWITCH_FAILED'
   | 'CONVERSATION_NOT_FOUND'
   | 'CONVERSATION_NAVIGATION_FAILED'
   | 'AUTH_REQUIRED'
@@ -174,14 +177,19 @@ export type BridgeCommand =
     }
   | {
       type: 'GEMINI_ERROR';
-      payload: { taskId: string; code: BridgeErrorCode; message: string };
+      payload: {
+        taskId: string;
+        code: BridgeErrorCode;
+        message: string;
+        diagnostics?: Record<string, unknown>;
+      };
     }
   | {
       type: 'GEMINI_CONVERSATION';
       payload: { taskId: string; conversationId: string };
     }
   | {
-      type: 'EXECUTE_ON_GEMINI' | 'EXECUTE_FIXED';
+      type: 'EXECUTE_ON_GEMINI' | 'EXECUTE_FIXED_V2';
       payload: {
         taskId: string;
         route?: import('./conversation').GeminiRoute;

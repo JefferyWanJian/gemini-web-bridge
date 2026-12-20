@@ -26,7 +26,12 @@ function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
   }
   const cmd: BridgeCommand = {
     type: 'GEMINI_ERROR',
-    payload: { taskId, code: outcome.code, message: outcome.message }
+    payload: {
+      taskId,
+      code: outcome.code,
+      message: outcome.message,
+      ...(outcome.diagnostics ? { diagnostics: outcome.diagnostics } : {})
+    }
   };
   void chrome.runtime.sendMessage(cmd).catch(() => undefined);
 }
@@ -47,12 +52,12 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     return false;
   }
 
-  if (message.type !== 'EXECUTE_ON_GEMINI' && message.type !== 'EXECUTE_FIXED') {
+  if (message.type !== 'EXECUTE_ON_GEMINI' && message.type !== 'EXECUTE_FIXED_V2') {
     return false;
   }
 
   const { taskId, prompt, newChat, route } = message.payload;
-  if (message.type === 'EXECUTE_FIXED' && !route) {
+  if (message.type === 'EXECUTE_FIXED_V2' && !route) {
     sendResponse({ ok: false });
     return false;
   }
@@ -155,7 +160,14 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       }
       const code = err instanceof GeminiAdapterError ? err.code : 'INTERNAL_ERROR';
       const msg = err instanceof Error ? err.message : String(err);
-      const outcome: GeminiTaskOutcome = { ok: false, code, message: msg };
+      const diagnostics =
+        err instanceof GeminiAdapterError ? err.diagnostics : undefined;
+      const outcome: GeminiTaskOutcome = {
+        ok: false,
+        code,
+        message: msg,
+        ...(diagnostics ? { diagnostics } : {})
+      };
       tracker.finish(taskId, outcome);
       sendOutcome(taskId, outcome);
     })

@@ -11,6 +11,7 @@ export type DaemonToExtensionMessage =
       requestId: string;
       prompt: string;
       targetId: string | null;
+      switchModel?: 'helium' | 'neon';
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
@@ -28,6 +29,7 @@ export type ExtensionToDaemonMessage =
   | {
       type: 'HELLO';
       fixedConversations: true;
+      fixedModelSwitch: true;
       extensionVersion: string;
     }
   | {
@@ -62,6 +64,7 @@ export type ExtensionToDaemonMessage =
       taskId: string | null;
       code: BridgeErrorCode;
       message: string;
+      diagnostics?: Record<string, unknown>;
     }
   | {
       type: 'STATUS_REPORT';

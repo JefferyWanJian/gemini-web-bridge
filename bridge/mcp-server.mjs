@@ -8,7 +8,7 @@ import { ensureAuthConfig, getAuthFilePath } from './auth.mjs';
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = {
   name: 'gemini-web-bridge',
-  version: '1.2.0'
+  version: '1.2.1'
 };
 
 const TOOLS = [
@@ -28,7 +28,7 @@ const TOOLS = [
         // result, never as inline base64.
         conversation: { type: 'string', description: 'Gemini ID or official chat URL' },
         task_name: { type: 'string', description: 'Configured conversation name' },
-        model: { type: 'string', description: 'Helium/Neon switching is unsupported' },
+        model: { type: 'string', description: 'Helium or Neon requires an existing conversation and matching web menu option' },
         new_chat: {
           type: 'boolean',
           description: 'Explicit true isolates an untargeted request. Omit for Muse 通用.'

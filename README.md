@@ -2,7 +2,9 @@
 
 个人学习与实验性开源项目：通过 Chrome Manifest V3 扩展与零第三方依赖的本机守护进程，将浏览器中已登录的 Gemini 网页版桥接给本地 CLI Agent（MCP）以及兼容 OpenAI 协议的本地客户端，同时支持在 ChatGPT 网页端快速调用 Gemini 网页端。
 
-## 1.2.0 固定对话与迁移
+## 1.2.1 固定对话与迁移
+
+本版整合纯图片完成判定。部署、三任务专用路径、原配置保留及回滚见 [DEPLOY.md](DEPLOY.md)。
 
 升级时先排空队列，再一起更新 daemon、扩展和 MCP，重启常驻客户端并刷新工具参数缓存。旧扩展未声明固定对话能力时，新 daemon 返回 `CONVERSATION_PROTOCOL_REQUIRED`。请勿将新客户端接到旧守护进程，旧版本可能忽略新字段。原有认证、附件和 `config.json` 保持不变。ChatGPT 页面侧的快捷操作仍使用原设置。
 
@@ -35,7 +37,9 @@ for name in ["Muse-X选题参谋", "Muse-AI工具雷达", "Muse-深度研究"]:
 
 原生 `POST /bridge/ask` 可先发送 `{"prompt":"请记住标记 A7"}`，再将返回的 `conversationId` 作为 `{"prompt":"刚才的标记是什么？","conversation":"<返回的 ID>"}` 的目标。MCP 示例为 `ask_gemini_web(prompt="请总结上轮", task_name="Muse-深度研究")`，查看 `structuredContent.conversationId` 或第二个文本块。OpenAI 非流式响应顶层提供同名字段。流式调用设置 `stream: true`，检查 `[DONE]` 前的 stop 块顶层字段和附件。流开始后失败检查 SSE 的 `error.code`。
 
-Muse 是否支持逐任务扩展请求体尚未实测。用测试任务核对实际发出的 `POST /v1/chat/completions` JSON 顶层字段及响应，连续两次对照 Gemini 地址栏、用户消息数与附件下载，确认没有额外新会话。若 Muse 丢弃自定义字段，需在调用端适配层注入 `task_name` 或 `conversation`。在提示词或模型名中写任务名不会路由。现有扩展只读取页面模型，氦、Helium、Neon 的模型切换请求在派发前返回 `MODEL_SWITCH_UNSUPPORTED`，不会新建对话。
+Muse 是否透传自定义字段须在实际连接器确认。三个固定任务建议各配专属 Base URL，分别使用 `/muse/x/v1`、`/muse/radar/v1`、`/muse/research/v1`。专属路径锁定任务，省略 `task_name` 仍会查映射，禁止另传 `conversation` 或冲突任务名。模型名和提示词不参与任务选择。
+
+`model` 精确填 `氦`、`Helium` 或 `Neon` 时只在已经绑定的目标内选择并复核网页标签。未绑定或要求另开对话返回 `MODEL_REQUIRES_CONVERSATION`。没有可验证的菜单、唯一选项或生效标签会报 `MODEL_SWITCH_UNSUPPORTED` 或 `MODEL_SWITCH_FAILED`。普通 `gemini-web` 沿用当前模型，`gemini-web-thinking` 仅保留原超时语义。菜单切换只在隔离 DOM 通过，实际账号的网页是否提供这些标签尚待验证。
 
 首次通用请求在串行派发时独占创建 `muse-default.json`。页面出现实际 ID 和对应用户消息后即原子替换为 `{"id":"<真实 ID>","accountIndex":0}`，无需等待附件。崩溃或超时导致创建结果未知时，保留 pending 并返回 `CONVERSATION_PENDING`。暂停派发并确认无在途任务，在网页核对账号、首条消息和真实 URL 后手动写入上述绑定。仅在确认完全未创建时才移走 pending 文件重试。配置损坏时先备份修复，勿直接删除绑定。
 
@@ -297,6 +301,11 @@ unset TOKEN
 
 #### 7.4 故障诊断与错误码
 
+- **完成判定**：同时跟踪回复文本与回复区媒体内容（图片 `img`/`generated-image`、Canvas 面板/编辑器、下载链接）；即使 Gemini 只返回图片/媒体而没有文字，也会在停止按钮消失、媒体内容稳定且结束操作栏出现后正常完成并提取附件，不会因等待文本而拖到 90 秒超时。
+- **附件抓取保护**：页面内单次附件 `fetch` 默认 10 秒超时，整体附件提取默认 15 秒超时；超时或失败时保留文本回复并通过 `attachmentError` 回报，不阻塞任务完成。
+- **幂等与新任务隔离**：同一 `taskId` 在内容脚本中重复投递会复用缓存结果/执行态；旧任务被中止后其迟到结果不会清空或干扰新任务的 tracker 状态。
+- **最小诊断字段**：HTTP 错误响应可能附带非敏感 `diagnostics`（如 `stage`、`elapsedMs`、`accepted`、`chunksReceived`、`lastChunkAgeMs`、`lastTextLength`、`hasMedia`、`stopVisible`、`actionBarPresent`），不包含提示词、回复正文或 Token。
+
 | 错误码/字段 | 典型含义 | 建议处理 |
 | --- | --- | --- |
 | `EXTENSION_DISCONNECTED` (503) | 扩展 WebSocket 未连接 | 检查扩展弹窗开关/Token 与 daemon 是否运行，等待自动重连 |
@@ -326,7 +335,7 @@ unset TOKEN
 
 **分阶段验收预期证据**（供真实环境操作，全程不要输出 Token）
 
-- **阶段 0 — 可复现构建**：`npm test` 15 个测试文件 91/91 通过、`npm run typecheck` 通过、连续两次 `npm run build` 的 `dist/` 文件 SHA-256 一致，`dist/manifest.json` 包含 `tabs/storage/alarms/scripting` 权限。
+- **阶段 0 — 可复现构建**：`npm test` 15 个测试文件 102/102 通过、`npm run typecheck` 通过、连续两次 `npm run build` 的 `dist/` 文件 SHA-256 一致，`dist/manifest.json` 包含 `tabs/storage/alarms/scripting` 权限。
 - **阶段 1 — daemon 部署与重启**：`GET /health` 返回 `ok=true`、`extensionConnected=true`、`extensionHealthy=true`、`extensionSocketOpen=true`、`extensionStale=false`、`extensionLastError=null`，且 `attachmentsPublicBaseUrl` 为配置的远程/Tailscale 基址；旧 Token 请求返回 401、轮换后的新 Token 请求成功；日志与命令输出不含 Token。
 - **阶段 2 — Chrome 扩展重载**：在 `chrome://extensions/` 重载扩展后，既有 Gemini 标签页 URL 与对话保持不变；对已有对话显式传入该页 `conversation` 发起请求成功；若旧内容脚本已失效，后台自动受控注入 `content-gemini.js` 而不刷新页面；重复同一 `taskId` 不产生第二次生成。
 - **阶段 3 — Mac 真实睡眠唤醒**：睡眠唤醒后约 2 秒内扩展自动重连；`GET /health` 的 `extensionConnected/extensionHealthy` 恢复为 `true`、`extensionStale=false`、`extensionLastPongAgeMs` 处于心跳间隔内；简单 `ask` 成功；若睡眠期间已有请求等待，可能收到 `EXTENSION_STALE`/`EXTENSION_DISCONNECTED`，重连后重试成功。

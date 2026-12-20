@@ -322,7 +322,11 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       body: JSON.stringify({ prompt: 'no accept', new_chat: true, timeout_ms: 1000 })
     });
     expect(noAck.status).toBe(504);
-    expect(await noAck.json()).toMatchObject({ ok: false, code: 'EXTENSION_NO_ACK' });
+    expect(await noAck.json()).toMatchObject({
+      ok: false,
+      code: 'EXTENSION_NO_ACK',
+      diagnostics: { stage: 'accepting', accepted: false }
+    });
     expect(sentToExtension.some((m) => m.type === 'CANCEL_REQUEST')).toBe(true);
 
     const daemonTimeout = daemonMod.createBridgeDaemon({
@@ -350,9 +354,18 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       body: JSON.stringify({ prompt: 'slow gemini', new_chat: true, timeout_ms: 40 })
     });
     expect(timedOut.status).toBe(504);
-    const timedOutJson = (await timedOut.json()) as { code: string; error: string };
+    const timedOutJson = (await timedOut.json()) as {
+      code: string;
+      error: string;
+      diagnostics: { stage: string; accepted: boolean; chunksReceived: number };
+    };
     expect(timedOutJson.code).toBe('TIMEOUT');
     expect(timedOutJson.error).toContain('Gemini 生成超时');
+    expect(timedOutJson.diagnostics).toMatchObject({
+      stage: 'gemini',
+      accepted: true,
+      chunksReceived: 0
+    });
     expect(timeoutSent.some((m) => m.type === 'CANCEL_REQUEST')).toBe(true);
   });
 
@@ -368,7 +381,11 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
     });
     activeDaemons.push(daemon);
     const invoke = createInMemoryHttpCall(daemon);
-    let nextError: { code: string; message: string } = { code: 'PAGE_UNRESPONSIVE', message: 'page stuck' };
+    let nextError: { code: string; message: string; diagnostics?: Record<string, unknown> } = {
+      code: 'PAGE_UNRESPONSIVE',
+      message: 'page stuck',
+      diagnostics: { elapsedMs: 20000, lastTextLength: 0, hasMedia: false }
+    };
     const { ws } = createMockSocket({
       onAsk: (send, msg) => {
         send({ type: 'TASK_ACCEPTED', requestId: msg.requestId, taskId: 't_err' });
@@ -384,7 +401,11 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       body: JSON.stringify({ prompt: 'page stuck', new_chat: true })
     });
     expect(pageRes.status).toBe(504);
-    expect(await pageRes.json()).toMatchObject({ ok: false, code: 'PAGE_UNRESPONSIVE' });
+    expect(await pageRes.json()).toMatchObject({
+      ok: false,
+      code: 'PAGE_UNRESPONSIVE',
+      diagnostics: { elapsedMs: 20000, lastTextLength: 0, hasMedia: false }
+    });
 
     nextError = { code: 'ATTACHMENT_FAILED', message: 'attachment pipe failed' };
     const attRes = await invoke('/bridge/ask', {

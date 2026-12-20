@@ -20,20 +20,31 @@ function target(value, account) {
   return { id, accountIndex: index ?? 0 };
 }
 
-export function parseRoute(body) {
+export const museTasks = Object.freeze({
+  x: 'Muse-X选题参谋',
+  radar: 'Muse-AI工具雷达',
+  research: 'Muse-深度研究'
+});
+
+export function parseRoute(body, pinnedName) {
+  if (pinnedName && (body.conversation !== undefined ||
+      (body.task_name !== undefined && body.task_name !== pinnedName))) fail('CONVERSATION_ROUTE_CONFLICT');
+  const name = pinnedName ?? body.task_name;
+  const model = typeof body.model === 'string' ? body.model.trim().toLowerCase() : '';
+  const switchModel = /^(氦|helium)$/.test(model) ? 'helium' : model === 'neon' ? 'neon' : undefined;
   const account = body.account_index;
   if (account != null && (!Number.isInteger(account) || account < 0 || account > 9999)) {
     fail('INVALID_ACCOUNT');
   }
-  if (typeof body.model === 'string' && /氦|helium|neon/i.test(body.model)) {
+  if (!switchModel && /氦|helium|neon/i.test(model)) {
     fail('MODEL_SWITCH_UNSUPPORTED', 422);
   }
-  if (body.conversation !== undefined) return target(body.conversation, account);
-  if (body.task_name !== undefined) {
-    if (typeof body.task_name !== 'string' || !body.task_name.trim()) fail('INVALID_TASK_NAME');
-    return { name: body.task_name, account };
+  if (body.conversation !== undefined) return { ...target(body.conversation, account), switchModel };
+  if (name !== undefined) {
+    if (typeof name !== 'string' || !name.trim()) fail('INVALID_TASK_NAME');
+    return { name, account, switchModel };
   }
-  return { fresh: body.new_chat === true, account };
+  return { fresh: body.new_chat === true, account, switchModel };
 }
 
 // Resolve only at dispatch, after the previous request had a chance to bind.
@@ -52,6 +63,7 @@ export function conversationStore(options) {
   }
   function resolve(route, owner) {
     if (route.id) return route;
+    if (route.switchModel && route.fresh) fail('MODEL_REQUIRES_CONVERSATION', 422);
     if (route.fresh) return { id: null, accountIndex: route.account ?? 0 };
     if (route.name && route.name !== 'Muse 通用') {
       const path = join(dir, 'conversations.json');
@@ -67,6 +79,7 @@ export function conversationStore(options) {
       if (route.account != null && route.account !== state.accountIndex) fail('CONVERSATION_ACCOUNT_MISMATCH');
       return target(state.id, state.accountIndex);
     }
+    if (route.switchModel) fail('MODEL_REQUIRES_CONVERSATION', 422);
     const accountIndex = route.account ?? 0;
     const pending = { pending: owner, accountIndex };
     if (!memory) {

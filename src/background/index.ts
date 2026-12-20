@@ -32,7 +32,7 @@ const localBridge = new LocalBridgeClient({
       conversationId: `local:${req.requestId}`,
       prompt: req.prompt,
       trigger: 'local_bridge',
-      route: { id: req.targetId, accountIndex: req.accountIndex ?? 0, preferPopup: req.preferPopup },
+      route: { id: req.targetId, switchModel: req.switchModel, accountIndex: req.accountIndex ?? 0, preferPopup: req.preferPopup },
       newChat: req.newChat
     });
     if (shouldDispatchImmediately) {
@@ -186,7 +186,7 @@ async function dispatchToGemini(
     }
 
     const command: BridgeCommand = {
-      type: task.route ? 'EXECUTE_FIXED' : 'EXECUTE_ON_GEMINI',
+      type: task.route ? 'EXECUTE_FIXED_V2' : 'EXECUTE_ON_GEMINI',
       payload: {
         taskId: task.taskId,
         route: task.route,
@@ -511,7 +511,12 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           message.payload.code,
           message.payload.message
         );
-        localBridge.notifyError(message.payload.taskId, message.payload.code, message.payload.message);
+        localBridge.notifyError(
+          message.payload.taskId,
+          message.payload.code,
+          message.payload.message,
+          message.payload.diagnostics
+        );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);
         }

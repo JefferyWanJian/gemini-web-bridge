@@ -214,6 +214,127 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     expect(String(onAttachmentError.mock.calls[0]?.[0])).toContain('附件提取失败');
   });
 
+  it('completes image-only assistant responses and extracts the generated image', async () => {
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const fetchImpl = async () => {
+      const bytes = new Uint8Array(png);
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/png' : null) },
+        arrayBuffer: async () => buffer.slice(0)
+      };
+    };
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    let captured: Array<{ filename: string; mimeType: string; size: number }> = [];
+    const onAttachments = vi.fn((items) => {
+      captured = items;
+    });
+    const onDelta = vi.fn();
+    const promise = adapter.sendAndStream('只生成一张图，不要文字', {
+      newChat: false,
+      onDelta,
+      onAttachments,
+      attachmentExtraction: { fetchImpl: fetchImpl as never, clickWaitMs: 0 },
+      signal: new AbortController().signal,
+      completionStableMs: 2500,
+      throttleMs: 100,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'blob:https://gemini.google.com/image-only');
+    img.setAttribute('data-filename', 'green.png');
+    content.appendChild(img);
+    modelResp.appendChild(content);
+    scroller.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.appendChild(actions);
+
+    await vi.advanceTimersByTimeAsync(2700);
+    const finalText = await promise;
+    expect(finalText).toBe('');
+    expect(onDelta).not.toHaveBeenCalledWith(expect.stringContaining('x'));
+    expect(onAttachments).toHaveBeenCalledTimes(1);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({ filename: 'green.png', mimeType: 'image/png', size: png.length });
+  });
+
+  it('does not let a hanging attachment fetch block task completion', async () => {
+    const fetchImpl = () => new Promise<never>(() => undefined);
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const onAttachments = vi.fn();
+    const onAttachmentError = vi.fn();
+    const promise = adapter.sendAndStream('附件抓取挂起测试', {
+      newChat: false,
+      onDelta: () => undefined,
+      onAttachments,
+      onAttachmentError,
+      attachmentExtraction: { fetchImpl: fetchImpl as never, clickWaitMs: 0 },
+      attachmentTimeoutMs: 100,
+      signal: new AbortController().signal,
+      completionStableMs: 2500,
+      throttleMs: 100,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '文本先返回';
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'blob:https://gemini.google.com/hanging');
+    img.setAttribute('data-filename', 'slow.png');
+    content.appendChild(img);
+    modelResp.appendChild(content);
+    scroller.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.appendChild(actions);
+
+    await vi.advanceTimersByTimeAsync(2700);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await promise).toBe('文本先返回');
+    expect(onAttachments).toHaveBeenCalledWith([]);
+    expect(onAttachmentError).toHaveBeenCalledTimes(1);
+    expect(String(onAttachmentError.mock.calls[0]?.[0])).toContain('附件提取超时');
+  });
+
   it('reports PAGE_UNRESPONSIVE when Gemini ignores a submitted prompt', async () => {
     const doc = new DOMParser().parseFromString(
       `<main>
@@ -236,7 +357,12 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
 
     await vi.advanceTimersByTimeAsync(50);
     const assertion = expect(promise).rejects.toMatchObject({
-      code: 'PAGE_UNRESPONSIVE'
+      code: 'PAGE_UNRESPONSIVE',
+      diagnostics: expect.objectContaining({
+        responseStarted: false,
+        hasMedia: false,
+        lastTextLength: 0
+      })
     } satisfies Partial<GeminiAdapterError>);
     await vi.advanceTimersByTimeAsync(400);
     await assertion;
@@ -388,5 +514,70 @@ describe('fixed Gemini page identity', () => {
     await vi.advanceTimersByTimeAsync(11000);
     await check;
     expect(click).not.toHaveBeenCalled();
+  });
+});
+
+describe('model selection in a verified conversation', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const id = '0123456789abcdef';
+
+  it.each(['success', 'reverse', 'redirect', 'missing', 'unchanged', 'ambiguous'])('handles %s without retries', async scenario => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const button = doc.querySelector('bard-mode-switcher button')!;
+    const success = scenario === 'success' || scenario === 'reverse';
+    button.textContent = scenario === 'reverse' ? 'Neon' : '氦';
+    const menu = doc.createElement('div');
+    menu.id = 'model-list';
+    const option = doc.createElement('button');
+    option.setAttribute('role', 'menuitemradio');
+    option.textContent = scenario === 'reverse' ? '氦' : 'Neon';
+    button.addEventListener('click', () => {
+      if (scenario === 'missing') return;
+      button.setAttribute('aria-controls', menu.id);
+      menu.append(option);
+      if (scenario === 'ambiguous') menu.append(option.cloneNode(true));
+      doc.body.append(menu);
+    });
+    let url = 'https://gemini.google.com/app/' + id;
+    const select = vi.fn(() => {
+      if (scenario !== 'unchanged') button.textContent = option.textContent;
+      if (scenario === 'redirect') url = 'https://gemini.google.com/app';
+      menu.remove();
+    });
+    option.addEventListener('click', select);
+    const click = vi.fn(() => {
+      const response = doc.createElement('model-response');
+      const image = doc.createElement('img');
+      image.src = 'blob:https://gemini.google.com/generated';
+      image.dataset.filename = 'result.png';
+      response.append(image, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', click);
+    const onConversation = vi.fn();
+    const onAttachments = vi.fn();
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('draw', {
+      route: { id, accountIndex: 0, switchModel: scenario === 'reverse' ? 'helium' : 'neon' }, newChat: false, signal: new AbortController().signal,
+      onConversation, onAttachments, onDelta: vi.fn(), humanDelayRange: [10, 10], throttleMs: 20,
+      completionStableMs: 80, attachmentExtraction: {
+        clickWaitMs: 0, fetchImpl: async () => ({
+          ok: true, headers: { get: key => key === 'content-type' ? 'image/png' : null },
+          arrayBuffer: async () => new Uint8Array([137,80,78,71,13,10,26,10]).buffer
+        })
+      }
+    });
+    const check = success ? expect(result).resolves.toBe('') :
+      expect(result).rejects.toMatchObject({ code: scenario === 'redirect' ? 'CONVERSATION_NAVIGATION_FAILED' :
+        scenario === 'unchanged' ? 'MODEL_SWITCH_FAILED' : 'MODEL_SWITCH_UNSUPPORTED' });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check;
+    expect(click).toHaveBeenCalledTimes(success ? 1 : 0);
+    expect(select.mock.calls.length).toBeLessThanOrEqual(1);
+    if (success) {
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(onConversation).toHaveBeenCalledWith(id);
+      expect(onAttachments).toHaveBeenCalledWith([expect.objectContaining({ filename: 'result.png' })]);
+    }
   });
 });

@@ -37,10 +37,13 @@ export interface AttachmentExtractionOptions {
   responseIndex?: number;
   source?: string;
   fetchImpl?: AttachmentFetchFn;
+  fetchTimeoutMs?: number;
   captureDownloads?: boolean;
   clickWaitMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
 }
+
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 
 export interface AttachmentGroup {
   responseIndex: number;
@@ -858,8 +861,28 @@ export async function extractAttachmentsFromResponse(
   const maxCount = opts.maxCount ?? ATTACHMENT_LIMITS.MAX_COUNT;
   const maxTotalBytes = opts.maxTotalBytes ?? ATTACHMENT_LIMITS.MAX_TOTAL_BYTES;
   const maxCanvasChars = opts.maxCanvasChars ?? ATTACHMENT_LIMITS.MAX_CANVAS_CHARS;
-  const fetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as AttachmentFetchFn);
-  if (typeof fetchImpl !== 'function') return [];
+  const rawFetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as AttachmentFetchFn);
+  if (typeof rawFetchImpl !== 'function') return [];
+  const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const fetchImpl: AttachmentFetchFn = (url, init) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`附件抓取超时（${fetchTimeoutMs}ms）`)),
+        fetchTimeoutMs
+      );
+      Promise.resolve()
+        .then(() => rawFetchImpl(url, init))
+        .then(
+          (res) => {
+            clearTimeout(timer);
+            resolve(res);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+    });
 
   const candidates: Candidate[] = [
     ...scanCanvas(responseEl),

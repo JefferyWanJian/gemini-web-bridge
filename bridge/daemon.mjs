@@ -12,10 +12,10 @@ import {
   detectSensitiveSecret,
   formatOpenAIMessagesToPrompt
 } from './openai-format.mjs';
-import { conversationStore, parseRoute } from './conversations.mjs';
+import { conversationStore, museTasks, parseRoute } from './conversations.mjs';
 import { upgradeToWebSocket } from './ws-server.mjs';
 
-const SERVER_VERSION = '1.2.0';
+const SERVER_VERSION = '1.2.1';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -84,6 +84,7 @@ function sendJson(res, statusCode, data) {
 export function createBridgeDaemon(options = {}) {
   const conversations = conversationStore(options);
   let routingReady = false;
+  let supportsModelSwitch = false;
   const authConfig = ensureAuthConfig(options);
   const attachmentStore = new AttachmentStore({
     outputDir: options.outputDir,
@@ -290,12 +291,21 @@ export function createBridgeDaemon(options = {}) {
       if (!routingReady) throw Object.assign(new Error('Upgrade Gemini extension'), {
         code: 'CONVERSATION_PROTOCOL_REQUIRED', statusCode: 503
       });
+      if (next.route.switchModel && !supportsModelSwitch) {
+        throw Object.assign(new Error('Upgrade extension for model switching'), {
+          code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
+        });
+      }
       next.binding = conversations.resolve(next.route, next.requestId);
     } catch (error) {
       finishActiveRequest({ ok: false, error });
       return;
     }
     lastDispatchAt = Date.now();
+    next.dispatchedAt = lastDispatchAt;
+    next.accepted = false;
+    next.chunksReceived = 0;
+    next.lastChunkAt = null;
 
     next.acceptTimer = setTimeout(() => {
       if (activeRequest?.requestId === next.requestId && !next.accepted) {
@@ -306,7 +316,16 @@ export function createBridgeDaemon(options = {}) {
           ok: false,
           error: Object.assign(
             new Error('Chrome 扩展未在限定时间内接单（扩展 Service Worker 可能失联或未响应）'),
-            { statusCode: 504, code: 'EXTENSION_NO_ACK' }
+            {
+              statusCode: 504,
+              code: 'EXTENSION_NO_ACK',
+              diagnostics: {
+                stage: 'accepting',
+                accepted: false,
+                elapsedMs: Date.now() - next.dispatchedAt,
+                extensionHealthy: isExtensionHealthy()
+              }
+            }
           )
         });
       }
@@ -317,11 +336,23 @@ export function createBridgeDaemon(options = {}) {
         if (isExtensionHealthy()) {
           extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
         }
+        const now = Date.now();
         finishActiveRequest({
           ok: false,
           error: Object.assign(
             new Error(`Gemini 生成超时（等待 ${next.timeoutMs}ms 未完成）`),
-            { statusCode: 504, code: 'TIMEOUT' }
+            {
+              statusCode: 504,
+              code: 'TIMEOUT',
+              diagnostics: {
+                stage: 'gemini',
+                accepted: Boolean(next.accepted),
+                chunksReceived: next.chunksReceived ?? 0,
+                elapsedMs: now - next.dispatchedAt,
+                lastChunkAgeMs: next.lastChunkAt === null ? null : now - next.lastChunkAt,
+                extensionHealthy: isExtensionHealthy()
+              }
+            }
           )
         });
       }
@@ -333,6 +364,7 @@ export function createBridgeDaemon(options = {}) {
       prompt: next.prompt,
       newChat: !next.binding.id,
       targetId: next.binding.id,
+      switchModel: next.route.switchModel,
       accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true
     });
@@ -407,6 +439,7 @@ export function createBridgeDaemon(options = {}) {
     switch (msg.type) {
       case 'HELLO':
         routingReady = msg.fixedConversations === true;
+        supportsModelSwitch = msg.fixedModelSwitch === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
         return;
@@ -439,6 +472,8 @@ export function createBridgeDaemon(options = {}) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
           }
+          activeRequest.chunksReceived = (activeRequest.chunksReceived ?? 0) + 1;
+          activeRequest.lastChunkAt = Date.now();
           if (activeRequest.onChunk) {
             activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
           }
@@ -457,6 +492,7 @@ export function createBridgeDaemon(options = {}) {
         if (msg.type === 'TASK_CONVERSATION') return;
         {
           activeRequest.settlingAttachments = true;
+          activeRequest.accepted = true;
           clearTimeout(activeRequest.timer);
           if (activeRequest.acceptTimer) {
             clearTimeout(activeRequest.acceptTimer);
@@ -503,7 +539,10 @@ export function createBridgeDaemon(options = {}) {
             msg.code === 'TIMEOUT' || msg.code === 'PAGE_UNRESPONSIVE' ? 504 : 502;
           const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
             statusCode,
-            code: msg.code || 'INTERNAL_ERROR'
+            code: msg.code || 'INTERNAL_ERROR',
+            ...(msg.diagnostics && typeof msg.diagnostics === 'object'
+              ? { diagnostics: msg.diagnostics }
+              : {})
           });
           finishActiveRequest({ ok: false, error: err });
         }
@@ -623,7 +662,10 @@ export function createBridgeDaemon(options = {}) {
       return handleAttachmentDownload(req, res, pathname);
     }
 
-    if (req.method === 'GET' && pathname === '/v1/models') {
+    // Pin by connector base path even when the client strips custom body fields.
+    const scoped = /^\/muse\/(x|radar|research)(\/v1\/(?:models|chat\/completions))$/.exec(pathname);
+    const apiPath = scoped?.[2] ?? pathname;
+    if (req.method === 'GET' && apiPath === '/v1/models') {
       const now = Math.floor(Date.now() / 1000);
       return sendJson(res, 200, {
         object: 'list',
@@ -675,12 +717,13 @@ export function createBridgeDaemon(options = {}) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
           code: err.code || 'INTERNAL_ERROR',
-          error: err.message || String(err)
+          error: err.message || String(err),
+          ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
         });
       }
     }
 
-    if (req.method === 'POST' && pathname === '/v1/chat/completions') {
+    if (req.method === 'POST' && apiPath === '/v1/chat/completions') {
       try {
         const body = await readJsonBody(req);
         const prompt = formatOpenAIMessagesToPrompt(body.messages);
@@ -708,7 +751,7 @@ export function createBridgeDaemon(options = {}) {
         const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
         const created = Math.floor(Date.now() / 1000);
         const stream = Boolean(body.stream);
-        const route = parseRoute(body);
+        const route = parseRoute(body, scoped ? museTasks[scoped[1]] : undefined);
         const timeoutMs =
           typeof body.timeout_ms === 'number'
             ? body.timeout_ms
@@ -846,7 +889,8 @@ export function createBridgeDaemon(options = {}) {
               error: {
                 message: err.message || String(err),
                 type: 'server_error',
-                code: err.code || 'internal_error'
+                code: err.code || 'internal_error',
+                ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
               }
             });
             writeSse('[DONE]');
@@ -859,7 +903,8 @@ export function createBridgeDaemon(options = {}) {
           error: {
             message: err.message || String(err),
             type: 'server_error',
-            code: err.code || 'internal_error'
+            code: err.code || 'internal_error',
+            ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
           }
         });
       }

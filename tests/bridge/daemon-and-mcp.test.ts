@@ -109,7 +109,7 @@ function createInMemoryHttpCall(daemon: { handleHttpRequest: (req: unknown, res:
 }
 
 function createMockExtensionSocket(
-  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; targetId: string | null; newChat: boolean }) => void
+  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; targetId: string | null; switchModel?: string; newChat: boolean }) => void
 ) {
   const emitter = new MiniEmitter();
   const ws = Object.assign(emitter, {
@@ -121,11 +121,11 @@ function createMockExtensionSocket(
       emitter.emit('close', 1000, 'closed');
     },
     sendJson(obj: unknown) {
-      const msg = obj as { type?: string; requestId?: string; prompt?: string; targetId?: string | null; newChat?: boolean };
+      const msg = obj as { type?: string; requestId?: string; prompt?: string; targetId?: string | null; switchModel?: string; newChat?: boolean };
       if (msg.type === 'ASK_GEMINI' && msg.requestId && typeof msg.prompt === 'string') {
         onAsk(
           (replyObj) => emitter.emit('message', JSON.stringify(replyObj)),
-          { requestId: msg.requestId, prompt: msg.prompt, targetId: msg.targetId ?? null, newChat: Boolean(msg.newChat) }
+          { requestId: msg.requestId, prompt: msg.prompt, targetId: msg.targetId ?? null, switchModel: msg.switchModel, newChat: Boolean(msg.newChat) }
         );
       }
       return true;
@@ -510,4 +510,52 @@ it('keeps early ID after a failed generation and refuses a different completion 
   expect(await (await ask()).json()).toMatchObject({ code: 'TIMEOUT' });
   expect(await (await ask()).json()).toMatchObject({ code: 'CONVERSATION_MISMATCH' });
   expect(seen).toEqual([null, id]);
+});
+
+it('pins three connector paths independently of body fields and passes model requests only to a bound target', async () => {
+  const { mkdtempSync, rmSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { mergeMuseBindings }: any = await import('../../bridge/bind-muse.mjs');
+  const configDir = mkdtempSync(join(tmpdir(), 'scoped-'));
+  try {
+    const token = crypto.randomUUID();
+    const daemon = daemonMod.createBridgeDaemon({ configDir, ephemeral: true, token, minIntervalMs: 0 });
+    activeDaemons.push(daemon);
+    const seen: unknown[] = [];
+    const ws = createMockExtensionSocket((send, { requestId, targetId, switchModel, newChat }) => {
+      seen.push([targetId, switchModel, newChat]);
+      send({ type: 'TASK_DONE', requestId, conversationId: targetId, finalText: 'ok' });
+    });
+    daemon.attachExtensionSocket(ws);
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, fixedModelSwitch: true }));
+    const invoke = createInMemoryHttpCall(daemon);
+    const ask = (prefix: string, extra = {}) => invoke(prefix + '/v1/chat/completions', {
+      method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'test' }], ...extra })
+    });
+    expect((await ask('/muse/x')).status).toBe(404);
+    expect((await ask('', { model: 'Neon' })).status).toBe(422);
+    expect((await ask('/muse/x', { task_name: 'Muse 通用' })).status).toBe(400);
+    expect((await ask('/muse/radar', { conversation: 'aaaaaaaaaaaaaaaa' })).status).toBe(400);
+    expect((await ask('/muse/invalid')).status).toBe(404);
+    const map = {
+      'Muse-X选题参谋': 'aaaaaaaaaaaaaaaa', 'Muse-AI工具雷达': 'bbbbbbbbbbbbbbbb', 'Muse-深度研究': 'cccccccccccccccc'
+    };
+    const file = join(configDir, 'conversations.json');
+    writeFileSync(file, '{"other":"dddddddddddddddd"}');
+    expect(() => mergeMuseBindings({ ...map, 'Muse-深度研究': map['Muse-X选题参谋'] }, { configDir })).toThrow();
+    mergeMuseBindings(map, { configDir });
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ other: 'dddddddddddddddd', ...map });
+    expect((await ask('/muse/x', { new_chat: true, model: '氦' })).status).toBe(200);
+    expect((await ask('/muse/radar', { model: 'Neon' })).status).toBe(200);
+    expect(await (await ask('/muse/research', { stream: true })).text()).toContain(map['Muse-深度研究']);
+    expect(seen).toEqual([
+      [map['Muse-X选题参谋'], 'helium', false],
+      [map['Muse-AI工具雷达'], 'neon', false],
+      [map['Muse-深度研究'], undefined, false]
+    ]);
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
+  }
 });
