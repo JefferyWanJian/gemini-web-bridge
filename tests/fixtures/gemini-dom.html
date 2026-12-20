@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<body>
+  <header>
+    <bard-mode-switcher>
+      <button data-test-id="bard-mode-menu-button">Gemini Pro Thinking</button>
+    </bard-mode-switcher>
+  </header>
+  <main role="main">
+    <infinite-scroller>
+      <model-response>
+        <div class="thought-process" data-thought="true">内部思考过程：先检查公式</div>
+        <message-content>
+          <p>最终结论：能量公式为 <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">E=mc^2</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">E=mc2</span></span>。</p>
+          <pre><div class="code-header"><span>typescript</span><button>Copy code</button></div><code>const ok = true;</code></pre>
+        </message-content>
+        <message-actions>
+          <button aria-label="Copy response">Copy</button>
+        </message-actions>
+      </model-response>
+    </infinite-scroller>
+    <input-area-v2>
+      <rich-textarea>
+        <div class="ql-editor" contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"></div>
+      </rich-textarea>
+      <button class="send-button" aria-label="Send message">Send</button>
+    </input-area-v2>
+  </main>
+</body>
+</html>

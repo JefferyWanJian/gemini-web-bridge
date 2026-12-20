@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gemini-web-bridge": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/path/to/GeminiWebBridge/bridge/mcp-server.mjs"
+      ]
+    }
+  }
+}

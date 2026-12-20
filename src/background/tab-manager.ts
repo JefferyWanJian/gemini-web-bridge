@@ -1,0 +1,131 @@
+import { GeminiWindowMode, LIMITS } from '../shared/types';
+
+export interface TabManagerApis {
+  tabs: Pick<typeof chrome.tabs, 'query' | 'create' | 'update'>;
+  windows: Pick<typeof chrome.windows, 'get' | 'create'>;
+}
+
+export interface EnsureGeminiTabOptions {
+  accountIndex?: number | null;
+  newChat?: boolean;
+  focusPopup?: boolean;
+  preferPopup?: boolean;
+}
+
+export interface EnsureGeminiTabResult {
+  tabId: number;
+  mode: GeminiWindowMode;
+  url: string;
+}
+
+const THINKING_MODEL_RE = /(?:thinking|deep|pro|思考|推理|reasoning)/i;
+
+export function resolveTimeoutMs(modelLabel: string | null | undefined): number {
+  if (modelLabel && THINKING_MODEL_RE.test(modelLabel)) {
+    return LIMITS.THINKING_TIMEOUT_MS;
+  }
+  return LIMITS.STANDARD_TIMEOUT_MS;
+}
+
+export function extractAccountIndexFromUrl(url: string): number | null {
+  const match = /\/u\/(\d+)(?:\/|$)/.exec(url);
+  if (!match || !match[1]) {
+    return null;
+  }
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function buildGeminiUrl(accountIndex?: number | null): string {
+  if (typeof accountIndex === 'number' && Number.isInteger(accountIndex) && accountIndex >= 0) {
+    return `https://gemini.google.com/u/${accountIndex}/app`;
+  }
+  return 'https://gemini.google.com/app';
+}
+
+export function isGeminiChatUrl(url: string, blankOnly = false): boolean {
+  try {
+    const { origin, pathname } = new URL(url);
+    if (origin !== 'https://gemini.google.com') return false;
+    return blankOnly
+      ? /^\/(?:u\/\d+\/)?app\/?$/.test(pathname)
+      : /^\/(?:u\/\d+\/)?app(?:\/[^/]+)?\/?$/.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureGeminiTab(
+  apis: TabManagerApis,
+  opts: EnsureGeminiTabOptions = {}
+): Promise<EnsureGeminiTabResult> {
+  const { accountIndex = null, preferPopup = true } = opts;
+
+  const existingTabs = await apis.tabs.query({ url: 'https://gemini.google.com/*' });
+  const candidates = existingTabs.filter((tab): tab is chrome.tabs.Tab & { id: number } => {
+    if (typeof tab.id !== 'number' || !isGeminiChatUrl(tab.url ?? '', opts.newChat)) {
+      return false;
+    }
+    if (accountIndex === null) {
+      return true;
+    }
+    const tabIdx = extractAccountIndexFromUrl(tab.url ?? '');
+    return tabIdx === accountIndex || (accountIndex === 0 && tabIdx === null);
+  });
+
+  // Priority 1: Already visible (active tab in a non-minimized window / PWA)
+  for (const tab of candidates) {
+    try {
+      const win = await apis.windows.get(tab.windowId);
+      if (tab.active && win.state !== 'minimized') {
+        await apis.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined);
+        return {
+          tabId: tab.id,
+          mode: win.type === 'popup' || win.type === 'app' ? 'popup' : 'visible',
+          url: tab.url ?? buildGeminiUrl(accountIndex)
+        };
+      }
+    } catch {
+      // Window lookup failed; continue checking remaining tabs
+    }
+  }
+
+  // Priority 2: Reuse existing background Gemini tab (mark autoDiscardable: false)
+  const fallbackExisting = candidates[0];
+  if (fallbackExisting) {
+    await apis.tabs.update(fallbackExisting.id, { autoDiscardable: false }).catch(() => undefined);
+    return {
+      tabId: fallbackExisting.id,
+      mode: 'background',
+      url: fallbackExisting.url ?? buildGeminiUrl(accountIndex)
+    };
+  }
+
+  // Priority 3: Create a popup window to stay visible & unthrottled, or fallback to background tab
+  const targetUrl = buildGeminiUrl(accountIndex);
+  if (preferPopup) {
+    try {
+      const createdWin = await apis.windows.create({
+        url: targetUrl,
+        type: 'popup',
+        focused: opts.focusPopup ?? false,
+        width: 520,
+        height: 760
+      });
+      const tabId = createdWin?.tabs?.[0]?.id;
+      if (typeof tabId === 'number') {
+        await apis.tabs.update(tabId, { autoDiscardable: false }).catch(() => undefined);
+        return { tabId, mode: 'popup', url: targetUrl };
+      }
+    } catch {
+      // Fall through to background tab creation
+    }
+  }
+
+  const createdTab = await apis.tabs.create({ url: targetUrl, active: false });
+  if (typeof createdTab.id !== 'number') {
+    throw new Error('Failed to create Gemini tab');
+  }
+  await apis.tabs.update(createdTab.id, { autoDiscardable: false }).catch(() => undefined);
+  return { tabId: createdTab.id, mode: 'background', url: targetUrl };
+}

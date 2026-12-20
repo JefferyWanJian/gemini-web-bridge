@@ -1,0 +1,368 @@
+import {
+  DaemonToExtensionMessage,
+  ExtensionToDaemonMessage,
+  isLoopbackWsUrl
+} from '../shared/local-bridge-protocol';
+import {
+  BridgeErrorCode,
+  DEFAULT_LOCAL_BRIDGE_CONFIG,
+  LOCAL_BRIDGE_ALARM_NAME,
+  LOCAL_BRIDGE_CONFIG_KEY,
+  LocalBridgeConfig,
+  LocalBridgeStatus,
+  SessionQueueState
+} from '../shared/types';
+
+export interface LocalBridgeHandlers {
+  onAskGemini: (req: {
+    requestId: string;
+    prompt: string;
+    newChat: boolean;
+    accountIndex?: number | null;
+    preferPopup?: boolean;
+  }) => Promise<{ taskId: string }>;
+  onCancelTask: (taskId: string) => Promise<void>;
+  getQueueState: () => SessionQueueState;
+}
+
+const RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
+
+export class LocalBridgeClient {
+  private readonly handlers: LocalBridgeHandlers;
+  private config: LocalBridgeConfig = { ...DEFAULT_LOCAL_BRIDGE_CONFIG };
+  private socket: WebSocket | null = null;
+  private connected = false;
+  private lastError: string | null = null;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private readonly requestToTask = new Map<string, string>();
+  private readonly taskToRequest = new Map<string, string>();
+
+  constructor(handlers: LocalBridgeHandlers) {
+    this.handlers = handlers;
+  }
+
+  async init(): Promise<void> {
+    await this.loadConfig();
+    if (this.config.enabled && this.config.token.trim()) {
+      await this.scheduleReconnectAlarm(true);
+      this.connect();
+    } else {
+      await this.scheduleReconnectAlarm(false);
+    }
+  }
+
+  async loadConfig(): Promise<LocalBridgeConfig> {
+    try {
+      const raw = await chrome.storage.local.get(LOCAL_BRIDGE_CONFIG_KEY);
+      const saved = raw[LOCAL_BRIDGE_CONFIG_KEY] as Partial<LocalBridgeConfig> | undefined;
+      this.config = {
+        enabled: Boolean(saved?.enabled),
+        wsUrl:
+          typeof saved?.wsUrl === 'string' && saved.wsUrl.trim()
+            ? saved.wsUrl.trim()
+            : DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl,
+        token: typeof saved?.token === 'string' ? saved.token.trim() : ''
+      };
+    } catch {
+      this.config = { ...DEFAULT_LOCAL_BRIDGE_CONFIG };
+    }
+    return { ...this.config };
+  }
+
+  async updateConfig(next: LocalBridgeConfig): Promise<LocalBridgeStatus> {
+    const normalized: LocalBridgeConfig = {
+      enabled: Boolean(next.enabled),
+      wsUrl: next.wsUrl.trim() || DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl,
+      token: next.token.trim()
+    };
+
+    if (normalized.enabled && !isLoopbackWsUrl(normalized.wsUrl)) {
+      this.lastError = '仅允许连接本机 ws://127.0.0.1 或 ws://localhost 地址';
+      return this.getStatus();
+    }
+
+    this.config = normalized;
+    this.lastError = null;
+    await chrome.storage.local.set({ [LOCAL_BRIDGE_CONFIG_KEY]: normalized });
+
+    this.disconnect();
+    if (normalized.enabled && normalized.token) {
+      await this.scheduleReconnectAlarm(true);
+      this.connect();
+    } else {
+      await this.scheduleReconnectAlarm(false);
+    }
+    return this.getStatus();
+  }
+
+  getConfig(): LocalBridgeConfig {
+    return { ...this.config };
+  }
+
+  getStatus(): LocalBridgeStatus {
+    const snap = this.handlers.getQueueState();
+    return {
+      enabled: this.config.enabled,
+      connected: this.connected,
+      wsUrl: this.config.wsUrl,
+      lastError: this.lastError,
+      activeTaskId: snap.activeTask?.taskId ?? null,
+      queueLength: snap.queue.length
+    };
+  }
+
+  ensureConnected(): void {
+    if (!this.config.enabled || !this.config.token) {
+      return;
+    }
+    if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.connect();
+  }
+
+  private async scheduleReconnectAlarm(active: boolean): Promise<void> {
+    try {
+      if (active) {
+        await chrome.alarms.create(LOCAL_BRIDGE_ALARM_NAME, { periodInMinutes: 0.5 });
+      } else {
+        await chrome.alarms.clear(LOCAL_BRIDGE_ALARM_NAME);
+      }
+    } catch {
+      // Ignore alarm errors in non-extension test environments
+    }
+  }
+
+  private connect(): void {
+    if (!this.config.enabled || !this.config.token) {
+      return;
+    }
+    if (!isLoopbackWsUrl(this.config.wsUrl)) {
+      this.lastError = '拒绝连接非本机 WebSocket 地址';
+      return;
+    }
+
+    this.clearReconnectTimer();
+    if (this.socket) {
+      try {
+        this.socket.close();
+      } catch {
+        // ignore
+      }
+      this.socket = null;
+    }
+
+    let wsUrl: string;
+    try {
+      const parsed = new URL(this.config.wsUrl);
+      parsed.searchParams.delete('token');
+      wsUrl = parsed.toString();
+    } catch {
+      this.lastError = '无效的 WebSocket URL';
+      return;
+    }
+
+    try {
+      // Chrome includes the URL in failed connection diagnostics.
+      const credential = Array.from(new TextEncoder().encode(this.config.token),
+        byte => byte.toString(16).padStart(2, '0')).join('');
+      const ws = new WebSocket(wsUrl, ['gemini-bridge', 'auth.' + credential]);
+      this.socket = ws;
+
+      ws.addEventListener('open', () => {
+        if (this.socket !== ws) return;
+        this.connected = true;
+        this.lastError = null;
+        this.reconnectAttempt = 0;
+        const version = chrome.runtime.getManifest?.().version ?? '1.1.0';
+        this.send({ type: 'HELLO', extensionVersion: version });
+        this.sendStatusReport();
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (this.socket !== ws) return;
+        const raw = typeof event.data === 'string' ? event.data : '';
+        if (!raw) return;
+        void this.handleDaemonMessage(raw);
+      });
+
+      ws.addEventListener('error', () => {
+        if (this.socket !== ws) return;
+        this.lastError = '无法连接本地桥接守护进程（请确认已启动 bridge:daemon 或本地 MCP 服务）';
+      });
+
+      ws.addEventListener('close', (ev) => {
+        if (this.socket !== ws) return;
+        this.connected = false;
+        this.socket = null;
+        if (ev.code === 4001 || ev.code === 1008) {
+          this.lastError = '认证失败：请检查扩展中的 Bridge Token 是否与本地一致';
+        } else if (!this.lastError) {
+          this.lastError = `连接已断开 (code ${ev.code})`;
+        }
+        this.scheduleRetry();
+      });
+    } catch (err) {
+      this.connected = false;
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.scheduleRetry();
+    }
+  }
+
+  private disconnect(): void {
+    this.clearReconnectTimer();
+    this.connected = false;
+    if (this.socket) {
+      const ws = this.socket;
+      this.socket = null;
+      try {
+        ws.close(1000, 'config updated');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleRetry(): void {
+    if (!this.config.enabled || !this.config.token) {
+      return;
+    }
+    this.clearReconnectTimer();
+    const delay =
+      RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 30_000;
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private send(msg: ExtensionToDaemonMessage): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      this.socket.send(JSON.stringify(msg));
+    } catch {
+      // ignore send errors on closing socket
+    }
+  }
+
+  private sendStatusReport(): void {
+    const snap = this.handlers.getQueueState();
+    this.send({
+      type: 'STATUS_REPORT',
+      activeTaskId: snap.activeTask?.taskId ?? null,
+      queueLength: snap.queue.length
+    });
+  }
+
+  private async handleDaemonMessage(raw: string): Promise<void> {
+    let msg: DaemonToExtensionMessage;
+    try {
+      msg = JSON.parse(raw) as DaemonToExtensionMessage;
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case 'HELLO_ACK':
+        return;
+
+      case 'PING':
+        this.send({ type: 'PONG', ts: msg.ts });
+        return;
+
+      case 'ASK_GEMINI': {
+        try {
+          const { taskId } = await this.handlers.onAskGemini({
+            requestId: msg.requestId,
+            prompt: msg.prompt,
+            newChat: msg.newChat,
+            accountIndex: msg.accountIndex,
+            preferPopup: msg.preferPopup
+          });
+          this.requestToTask.set(msg.requestId, taskId);
+          this.taskToRequest.set(taskId, msg.requestId);
+          this.send({
+            type: 'TASK_ACCEPTED',
+            requestId: msg.requestId,
+            taskId
+          });
+          this.sendStatusReport();
+        } catch (err) {
+          this.send({
+            type: 'TASK_ERROR',
+            requestId: msg.requestId,
+            taskId: null,
+            code: 'INTERNAL_ERROR',
+            message: err instanceof Error ? err.message : String(err)
+          });
+        }
+        return;
+      }
+
+      case 'CANCEL_REQUEST': {
+        const taskId = this.requestToTask.get(msg.requestId);
+        if (taskId) {
+          await this.handlers.onCancelTask(taskId);
+          this.cleanupMapping(taskId);
+        }
+        return;
+      }
+    }
+  }
+
+  private cleanupMapping(taskId: string): string | null {
+    const requestId = this.taskToRequest.get(taskId) ?? null;
+    if (requestId) {
+      this.taskToRequest.delete(taskId);
+      this.requestToTask.delete(requestId);
+    }
+    return requestId;
+  }
+
+  notifyChunk(taskId: string, text: string): void {
+    const requestId = this.taskToRequest.get(taskId);
+    if (!requestId) return;
+    this.send({ type: 'TASK_CHUNK', requestId, taskId, text });
+  }
+
+  notifyDone(taskId: string, finalText: string, modelLabel: string | null): void {
+    const requestId = this.cleanupMapping(taskId);
+    if (!requestId) return;
+    this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel });
+    this.sendStatusReport();
+  }
+
+  notifyError(taskId: string, code: BridgeErrorCode, message: string): void {
+    const requestId = this.cleanupMapping(taskId);
+    if (!requestId) return;
+    this.send({ type: 'TASK_ERROR', requestId, taskId, code, message });
+    this.sendStatusReport();
+  }
+
+  notifyEmergencyStop(): void {
+    for (const [taskId, requestId] of this.taskToRequest.entries()) {
+      this.send({
+        type: 'TASK_ERROR',
+        requestId,
+        taskId,
+        code: 'CANCELLED',
+        message: '用户触发了紧急熔断停止'
+      });
+    }
+    this.taskToRequest.clear();
+    this.requestToTask.clear();
+    this.sendStatusReport();
+  }
+}

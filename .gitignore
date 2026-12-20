@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build & test artifacts
+dist/
+coverage/
+*.zip
+
+# Local credentials & secrets
+auth.json
+.gemini-web-bridge/
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+
+# Local editor / MCP overrides
+.mcp.json
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

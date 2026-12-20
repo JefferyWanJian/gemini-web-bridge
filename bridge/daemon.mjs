@@ -1,0 +1,674 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
+import {
+  buildChatCompletionChunk,
+  buildChatCompletionResponse,
+  computeIncrementalDelta,
+  detectSensitiveSecret,
+  formatOpenAIMessagesToPrompt
+} from './openai-format.mjs';
+import { upgradeToWebSocket } from './ws-server.mjs';
+
+const SERVER_VERSION = '1.1.0';
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_MIN_INTERVAL_MS = 2_500;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+
+function safeTokenEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function extractBearerToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (m && m[1]) return m[1].trim();
+  }
+  return '';
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, data) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+export function createBridgeDaemon(options = {}) {
+  const authConfig = ensureAuthConfig(options);
+  const minIntervalMs =
+    typeof options.minIntervalMs === 'number' && options.minIntervalMs >= 0
+      ? options.minIntervalMs
+      : DEFAULT_MIN_INTERVAL_MS;
+  const startedAt = Date.now();
+
+  let extensionWs = null;
+  let extensionVersion = null;
+  let extensionQueueState = { activeTaskId: null, queueLength: 0 };
+
+  let activeRequest = null;
+  const pendingQueue = [];
+  let lastDispatchAt = 0;
+  let cooldownTimer = null;
+
+  function clearCooldownTimer() {
+    if (cooldownTimer !== null) {
+      clearTimeout(cooldownTimer);
+      cooldownTimer = null;
+    }
+  }
+
+  function finishActiveRequest(outcome) {
+    const current = activeRequest;
+    if (!current) return;
+    activeRequest = null;
+    clearTimeout(current.timer);
+    if (outcome.ok) {
+      current.resolve(outcome);
+    } else {
+      current.reject(outcome.error);
+    }
+    scheduleNextDispatch();
+  }
+
+  function scheduleNextDispatch() {
+    if (activeRequest || pendingQueue.length === 0) return;
+    if (!extensionWs || !extensionWs.isOpen) {
+      while (pendingQueue.length > 0) {
+        const item = pendingQueue.shift();
+        item.reject(
+          Object.assign(new Error('Chrome extension is not connected to GeminiWebBridge daemon'), {
+            statusCode: 503,
+            code: 'EXTENSION_DISCONNECTED'
+          })
+        );
+      }
+      return;
+    }
+
+    const elapsed = Date.now() - lastDispatchAt;
+    const waitMs = Math.max(0, minIntervalMs - elapsed);
+    if (waitMs > 0 && lastDispatchAt > 0) {
+      clearCooldownTimer();
+      cooldownTimer = setTimeout(() => {
+        cooldownTimer = null;
+        dispatchNextNow();
+      }, waitMs);
+      return;
+    }
+    dispatchNextNow();
+  }
+
+  function dispatchNextNow() {
+    if (activeRequest || pendingQueue.length === 0) return;
+    if (!extensionWs || !extensionWs.isOpen) {
+      scheduleNextDispatch();
+      return;
+    }
+
+    const next = pendingQueue.shift();
+    activeRequest = next;
+    lastDispatchAt = Date.now();
+
+    next.timer = setTimeout(() => {
+      if (activeRequest?.requestId === next.requestId) {
+        if (extensionWs?.isOpen) {
+          extensionWs.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
+        }
+        finishActiveRequest({
+          ok: false,
+          error: Object.assign(new Error(`Gemini Web request timed out after ${next.timeoutMs}ms`), {
+            statusCode: 504,
+            code: 'TIMEOUT'
+          })
+        });
+      }
+    }, next.timeoutMs);
+
+    extensionWs.sendJson({
+      type: 'ASK_GEMINI',
+      requestId: next.requestId,
+      prompt: next.prompt,
+      newChat: next.newChat,
+      accountIndex: next.accountIndex ?? null,
+      preferPopup: next.preferPopup ?? true
+    });
+  }
+
+  function enqueueGeminiRequest({ prompt, newChat = true, timeoutMs = DEFAULT_TIMEOUT_MS, onChunk, accountIndex, preferPopup }) {
+    if (!extensionWs || !extensionWs.isOpen) {
+      return Promise.reject(
+        Object.assign(
+          new Error('Chrome 扩展尚未连接到本地桥接服务。请在 Chrome 扩展弹窗中填写 Token 并开启连接。'),
+          { statusCode: 503, code: 'EXTENSION_DISCONNECTED' }
+        )
+      );
+    }
+
+    const clampedTimeout = Math.min(Math.max(5_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS), MAX_TIMEOUT_MS);
+    const requestId = `req_${randomUUID().slice(0, 12)}`;
+
+    return new Promise((resolve, reject) => {
+      const entry = {
+        requestId,
+        prompt,
+        newChat: Boolean(newChat),
+        timeoutMs: clampedTimeout,
+        accountIndex,
+        preferPopup,
+        onChunk: typeof onChunk === 'function' ? onChunk : null,
+        timer: null,
+        resolve,
+        reject
+      };
+      pendingQueue.push(entry);
+      scheduleNextDispatch();
+    });
+  }
+
+  function cancelRequestById(requestId) {
+    const idx = pendingQueue.findIndex((item) => item.requestId === requestId);
+    if (idx !== -1) {
+      const [removed] = pendingQueue.splice(idx, 1);
+      removed.reject(Object.assign(new Error('Request cancelled by client'), { statusCode: 499, code: 'CANCELLED' }));
+      return;
+    }
+    if (activeRequest?.requestId === requestId) {
+      if (extensionWs?.isOpen) {
+        extensionWs.sendJson({ type: 'CANCEL_REQUEST', requestId });
+      }
+      finishActiveRequest({
+        ok: false,
+        error: Object.assign(new Error('Request cancelled by client'), { statusCode: 499, code: 'CANCELLED' })
+      });
+    }
+  }
+
+  function handleExtensionMessage(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case 'HELLO':
+        extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
+        extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
+        return;
+
+      case 'STATUS_REPORT':
+        extensionQueueState = {
+          activeTaskId: msg.activeTaskId ?? null,
+          queueLength: typeof msg.queueLength === 'number' ? msg.queueLength : 0
+        };
+        return;
+
+      case 'PONG':
+        return;
+
+      case 'TASK_ACCEPTED':
+        return;
+
+      case 'TASK_CHUNK':
+        if (activeRequest && activeRequest.requestId === msg.requestId && activeRequest.onChunk) {
+          activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
+        }
+        return;
+
+      case 'TASK_DONE':
+        if (activeRequest && activeRequest.requestId === msg.requestId) {
+          finishActiveRequest({
+            ok: true,
+            finalText: typeof msg.finalText === 'string' ? msg.finalText : '',
+            modelLabel: msg.modelLabel ?? 'gemini-web',
+            taskId: msg.taskId ?? null
+          });
+        }
+        return;
+
+      case 'TASK_ERROR':
+        if (activeRequest && activeRequest.requestId === msg.requestId) {
+          const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
+            statusCode: msg.code === 'TIMEOUT' ? 504 : 502,
+            code: msg.code || 'INTERNAL_ERROR'
+          });
+          finishActiveRequest({ ok: false, error: err });
+        }
+        return;
+    }
+  }
+
+  function getStatusPayload() {
+    return {
+      ok: true,
+      serverVersion: SERVER_VERSION,
+      extensionConnected: Boolean(extensionWs && extensionWs.isOpen),
+      extensionVersion,
+      activeRequestId: activeRequest?.requestId ?? null,
+      daemonQueueLength: pendingQueue.length,
+      extensionQueueState,
+      openaiBaseUrl: `http://${authConfig.host}:${getActualPort()}/v1`,
+      wsUrl: `ws://${authConfig.host}:${getActualPort()}/ws`,
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
+    };
+  }
+
+  function isAuthorized(req, urlObj) {
+    const bearer = extractBearerToken(req);
+    const queryToken = urlObj.searchParams.get('token') || '';
+    return safeTokenEquals(bearer, authConfig.token) || safeTokenEquals(queryToken, authConfig.token);
+  }
+
+  async function handleHttpRequest(req, res) {
+    const urlObj = new URL(req.url || '/', `http://${authConfig.host}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === 'GET' && pathname === '/health') {
+      return sendJson(res, 200, getStatusPayload());
+    }
+
+    if (!isAuthorized(req, urlObj)) {
+      return sendJson(res, 401, {
+        error: {
+          message: 'Unauthorized: provide Authorization: Bearer <token> from ~/.gemini-web-bridge/auth.json',
+          type: 'authentication_error',
+          code: 'invalid_api_key'
+        }
+      });
+    }
+
+    if (req.method === 'GET' && pathname === '/v1/models') {
+      const now = Math.floor(Date.now() / 1000);
+      return sendJson(res, 200, {
+        object: 'list',
+        data: [
+          { id: 'gemini-web', object: 'model', created: now, owned_by: 'gemini-web-bridge' },
+          { id: 'gemini-web-thinking', object: 'model', created: now, owned_by: 'gemini-web-bridge' }
+        ]
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/bridge/ask') {
+      try {
+        const body = await readJsonBody(req);
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) {
+          return sendJson(res, 400, { ok: false, error: 'prompt is required' });
+        }
+        if (!body.allow_secrets) {
+          const scan = detectSensitiveSecret(prompt);
+          if (scan.matched) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: 'SECRET_DETECTED',
+              error: `检测到疑似敏感凭据（${scan.reason}），已拦截发送。如确认安全可传 allow_secrets: true。`
+            });
+          }
+        }
+        const result = await enqueueGeminiRequest({
+          prompt,
+          newChat: body.new_chat !== false,
+          timeoutMs: body.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+          accountIndex: body.account_index ?? null,
+          preferPopup: body.prefer_popup ?? true
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          text: result.finalText,
+          model: result.modelLabel,
+          taskId: result.taskId
+        });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, {
+          ok: false,
+          code: err.code || 'INTERNAL_ERROR',
+          error: err.message || String(err)
+        });
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/chat/completions') {
+      try {
+        const body = await readJsonBody(req);
+        const prompt = formatOpenAIMessagesToPrompt(body.messages);
+        if (!prompt) {
+          return sendJson(res, 400, {
+            error: { message: 'messages must contain at least one non-empty text message', type: 'invalid_request_error' }
+          });
+        }
+
+        const allowSecrets = Boolean(body.allow_secrets);
+        if (!allowSecrets) {
+          const scan = detectSensitiveSecret(prompt);
+          if (scan.matched) {
+            return sendJson(res, 400, {
+              error: {
+                message: `Blocked potential secret (${scan.reason}) before forwarding to Gemini Web.`,
+                type: 'invalid_request_error',
+                code: 'secret_detected'
+              }
+            });
+          }
+        }
+
+        const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemini-web';
+        const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+        const created = Math.floor(Date.now() / 1000);
+        const stream = Boolean(body.stream);
+        const timeoutMs =
+          typeof body.timeout_ms === 'number'
+            ? body.timeout_ms
+            : model.includes('thinking')
+              ? MAX_TIMEOUT_MS
+              : DEFAULT_TIMEOUT_MS;
+
+        if (!stream) {
+          const result = await enqueueGeminiRequest({
+            prompt,
+            newChat: body.new_chat !== false,
+            timeoutMs
+          });
+          return sendJson(
+            res,
+            200,
+            buildChatCompletionResponse({
+              id: completionId,
+              model,
+              content: result.finalText,
+              created
+            })
+          );
+        }
+
+        if (!extensionWs || !extensionWs.isOpen) {
+          return sendJson(res, 503, {
+            error: {
+              message: 'Chrome extension is not connected to GeminiWebBridge daemon.',
+              type: 'service_unavailable_error',
+              code: 'extension_disconnected'
+            }
+          });
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive'
+        });
+
+        const writeSse = (payload) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`);
+          }
+        };
+
+        writeSse(
+          buildChatCompletionChunk({
+            id: completionId,
+            model,
+            delta: { role: 'assistant' },
+            created
+          })
+        );
+
+        let sentText = '';
+        let clientClosed = false;
+        let boundReqId = null;
+
+        req.on('close', () => {
+          if (!res.writableEnded) {
+            clientClosed = true;
+            if (boundReqId) {
+              cancelRequestById(boundReqId);
+            }
+          }
+        });
+
+        const promise = enqueueGeminiRequest({
+          prompt,
+          newChat: body.new_chat !== false,
+          timeoutMs,
+          onChunk: (fullChunkText) => {
+            if (clientClosed) return;
+            const deltaText = computeIncrementalDelta(sentText, fullChunkText);
+            if (deltaText) {
+              sentText = fullChunkText;
+              writeSse(
+                buildChatCompletionChunk({
+                  id: completionId,
+                  model,
+                  delta: { content: deltaText },
+                  created
+                })
+              );
+            }
+          }
+        });
+
+        const lastQueued = pendingQueue[pendingQueue.length - 1];
+        boundReqId = activeRequest?.prompt === prompt ? activeRequest.requestId : lastQueued?.requestId ?? null;
+
+        try {
+          const result = await promise;
+          if (!clientClosed) {
+            const tail = computeIncrementalDelta(sentText, result.finalText);
+            if (tail) {
+              writeSse(
+                buildChatCompletionChunk({
+                  id: completionId,
+                  model,
+                  delta: { content: tail },
+                  created
+                })
+              );
+            }
+            writeSse(
+              buildChatCompletionChunk({
+                id: completionId,
+                model,
+                delta: {},
+                finishReason: 'stop',
+                created
+              })
+            );
+            writeSse('[DONE]');
+            res.end();
+          }
+        } catch (err) {
+          if (!clientClosed && !res.writableEnded) {
+            writeSse({
+              error: {
+                message: err.message || String(err),
+                type: 'server_error',
+                code: err.code || 'internal_error'
+              }
+            });
+            writeSse('[DONE]');
+            res.end();
+          }
+        }
+        return;
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, {
+          error: {
+            message: err.message || String(err),
+            type: 'server_error',
+            code: err.code || 'internal_error'
+          }
+        });
+      }
+    }
+
+    return sendJson(res, 404, { error: { message: 'Not Found', type: 'invalid_request_error' } });
+  }
+
+  function attachExtensionSocket(ws) {
+    if (extensionWs && extensionWs !== ws) {
+      extensionWs.close(1000, 'replaced by newer extension connection');
+    }
+    extensionWs = ws;
+
+    // SimpleWebSocket emits close after error. Keep the daemon alive on reset.
+    ws.on('error', () => {});
+    ws.on('message', (text) => handleExtensionMessage(text));
+    ws.on('close', () => {
+      if (extensionWs === ws) {
+        extensionWs = null;
+        if (activeRequest) {
+          finishActiveRequest({
+            ok: false,
+            error: Object.assign(new Error('Chrome extension disconnected during active task'), {
+              statusCode: 503,
+              code: 'EXTENSION_DISCONNECTED'
+            })
+          });
+        }
+      }
+    });
+  }
+
+  const server = http.createServer((req, res) => {
+    void handleHttpRequest(req, res);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const urlObj = new URL(req.url || '/', `http://${authConfig.host}`);
+    if (urlObj.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const protocols = (req.headers['sec-websocket-protocol'] || '').split(',').map(s => s.trim());
+    const bridgeProtocol = protocols.includes('gemini-bridge');
+    const authenticated = bridgeProtocol && safeTokenEquals(
+      protocols.find(p => p.startsWith('auth.')), 'auth.' + Buffer.from(authConfig.token).toString('hex')
+    );
+    if (!authenticated && !isAuthorized(req, urlObj)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const ws = upgradeToWebSocket(req, socket, head, bridgeProtocol ? 'gemini-bridge' : null);
+    if (!ws) return;
+    attachExtensionSocket(ws);
+  });
+
+  const heartbeat = setInterval(() => {
+    if (extensionWs && extensionWs.isOpen) {
+      extensionWs.ping(String(Date.now()));
+      extensionWs.sendJson({ type: 'PING', ts: Date.now() });
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref?.();
+
+  function getActualPort() {
+    const addr = server.address();
+    return typeof addr === 'object' && addr ? addr.port : authConfig.port;
+  }
+
+  return {
+    authConfig,
+    server,
+    handleHttpRequest,
+    attachExtensionSocket,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(authConfig.port, DEFAULT_HOST, () => {
+          server.removeListener('error', reject);
+          resolve({
+            host: DEFAULT_HOST,
+            port: getActualPort(),
+            token: authConfig.token,
+            authFilePath: authConfig.authFilePath
+          });
+        });
+      });
+    },
+    stop() {
+      clearInterval(heartbeat);
+      clearCooldownTimer();
+      if (extensionWs) {
+        extensionWs.close(1001, 'server shutting down');
+        extensionWs = null;
+      }
+      if (activeRequest) {
+        finishActiveRequest({
+          ok: false,
+          error: Object.assign(new Error('Daemon shutting down'), { statusCode: 503, code: 'SHUTDOWN' })
+        });
+      }
+      return new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+      });
+    }
+  };
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const daemon = createBridgeDaemon();
+  daemon
+    .start()
+    .then((info) => {
+      console.error(`[GeminiWebBridge] Local daemon listening on http://${info.host}:${info.port}`);
+      console.error(`[GeminiWebBridge] Extension WS URL : ws://${info.host}:${info.port}/ws`);
+      console.error(`[GeminiWebBridge] OpenAI Base URL  : http://${info.host}:${info.port}/v1`);
+      console.error(`[GeminiWebBridge] Auth config file : ${info.authFilePath}`);
+    })
+    .catch((err) => {
+      console.error('[GeminiWebBridge] Failed to start daemon:', err.message);
+      process.exit(1);
+    });
+
+  const shutdown = () => {
+    void daemon.stop().then(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

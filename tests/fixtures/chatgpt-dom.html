@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<body>
+  <header>
+    <button data-testid="model-switcher-dropdown-button">ChatGPT 5</button>
+  </header>
+  <main role="main">
+    <article data-testid="conversation-turn-1">
+      <div data-message-author-role="assistant" data-message-id="msg-101">
+        <div class="markdown"><p>这是第一条助手回复。</p></div>
+        <div role="group">
+          <button data-testid="copy-turn-action-button">Copy</button>
+        </div>
+      </div>
+    </article>
+  </main>
+  <form>
+    <div id="prompt-textarea" contenteditable="true" role="textbox"></div>
+    <button data-testid="send-button" type="submit">Send</button>
+  </form>
+</body>
+</html>

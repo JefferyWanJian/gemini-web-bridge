@@ -1,0 +1,431 @@
+// @vitest-environment node
+import { afterEach, describe, expect, it } from 'vitest';
+import { isLoopbackWsUrl } from '../../src/shared/local-bridge-protocol';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const daemonMod: any = await import('../../bridge/daemon.mjs');
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const mcpMod: any = await import('../../bridge/mcp-server.mjs');
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const formatMod: any = await import('../../bridge/openai-format.mjs');
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const wsMod: any = await import('../../bridge/ws-server.mjs');
+
+class MiniEmitter {
+  private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+
+  on(event: string, fn: (...args: unknown[]) => void): this {
+    const arr = this.listeners.get(event) ?? [];
+    arr.push(fn);
+    this.listeners.set(event, arr);
+    return this;
+  }
+
+  emit(event: string, ...args: unknown[]): boolean {
+    const arr = this.listeners.get(event) ?? [];
+    for (const fn of arr) {
+      fn(...args);
+    }
+    return arr.length > 0;
+  }
+}
+
+interface ActiveDaemon {
+  stop: () => Promise<void>;
+}
+
+const activeDaemons: ActiveDaemon[] = [];
+
+afterEach(async () => {
+  while (activeDaemons.length > 0) {
+    const d = activeDaemons.pop();
+    await d?.stop();
+  }
+});
+
+function createInMemoryHttpCall(daemon: { handleHttpRequest: (req: unknown, res: unknown) => Promise<void> }) {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  return async (
+    path: string,
+    opts: { method?: string; headers?: Record<string, string>; body?: string } = {}
+  ): Promise<{ ok: boolean; status: number; text: () => Promise<string>; json: () => Promise<unknown> }> => {
+    const req = Object.assign(new MiniEmitter(), {
+      method: opts.method ?? 'GET',
+      url: path,
+      headers: Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
+      destroy: () => undefined
+    });
+
+    let statusCode = 200;
+    const chunks: string[] = [];
+    let ended = false;
+    let resolveEnd!: () => void;
+    const endPromise = new Promise<void>((r) => {
+      resolveEnd = r;
+    });
+
+    const pushChunk = (chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }));
+    };
+
+    const res = {
+      get writableEnded() {
+        return ended;
+      },
+      writeHead(code: number) {
+        statusCode = code;
+      },
+      write(chunk: string | Uint8Array) {
+        pushChunk(chunk);
+      },
+      end(chunk?: string | Uint8Array) {
+        if (chunk !== undefined) {
+          pushChunk(chunk);
+        }
+        ended = true;
+        resolveEnd();
+      }
+    };
+
+    const handlerPromise = daemon.handleHttpRequest(req, res);
+    queueMicrotask(() => {
+      if (opts.body) {
+        req.emit('data', encoder.encode(opts.body));
+      }
+      req.emit('end');
+    });
+
+    await Promise.all([handlerPromise, endPromise]);
+    const bodyText = chunks.join('');
+    return {
+      ok: statusCode >= 200 && statusCode < 300,
+      status: statusCode,
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText)
+    };
+  };
+}
+
+function createMockExtensionSocket(
+  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; newChat: boolean }) => void
+) {
+  const emitter = new MiniEmitter();
+  const ws = Object.assign(emitter, {
+    isOpen: true,
+    ping: () => true,
+    close() {
+      if (!this.isOpen) return;
+      this.isOpen = false;
+      emitter.emit('close', 1000, 'closed');
+    },
+    sendJson(obj: unknown) {
+      const msg = obj as { type?: string; requestId?: string; prompt?: string; newChat?: boolean };
+      if (msg.type === 'ASK_GEMINI' && msg.requestId && typeof msg.prompt === 'string') {
+        onAsk(
+          (replyObj) => emitter.emit('message', JSON.stringify(replyObj)),
+          { requestId: msg.requestId, prompt: msg.prompt, newChat: Boolean(msg.newChat) }
+        );
+      }
+      return true;
+    }
+  });
+  return ws;
+}
+
+function buildMaskedClientTextFrame(text: string): Uint8Array {
+  const payload = new TextEncoder().encode(text);
+  const mask = new Uint8Array([0x12, 0x34, 0x56, 0x78]);
+  let header: Uint8Array;
+  if (payload.length < 126) {
+    header = new Uint8Array([0x81, 0x80 | payload.length]);
+  } else {
+    header = new Uint8Array(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header[2] = (payload.length >> 8) & 0xff;
+    header[3] = payload.length & 0xff;
+  }
+  const out = new Uint8Array(header.length + mask.length + payload.length);
+  out.set(header, 0);
+  out.set(mask, header.length);
+  for (let i = 0; i < payload.length; i++) {
+    out[header.length + mask.length + i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+  }
+  return out;
+}
+
+describe('Local Bridge security, RFC 6455 WS & formatting helpers', () => {
+  it('allows only loopback ws protocol URLs', () => {
+    const wsProto = 'ws:';
+    const wssProto = 'wss:';
+    const httpProto = 'http:';
+    expect(isLoopbackWsUrl(`${wsProto}//127.0.0.1:18765/ws`)).toBe(true);
+    expect(isLoopbackWsUrl(`${wsProto}//localhost:18765/ws`)).toBe(true);
+    expect(isLoopbackWsUrl(`${wsProto}//[::1]:18765/ws`)).toBe(true);
+    expect(isLoopbackWsUrl(`${wsProto}//203.0.113.5:18765/ws`)).toBe(false);
+    expect(isLoopbackWsUrl(`${wssProto}//127.0.0.1:18765/ws`)).toBe(false);
+    expect(isLoopbackWsUrl(`${httpProto}//127.0.0.1:18765/ws`)).toBe(false);
+  });
+
+  it('computes RFC 6455 accept key and decodes short + extended masked client frames', () => {
+    expect(wsMod.computeAcceptKey('dGhlIHNhbXBsZSBub25jZQ==')).toBe('s3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+
+    const fakeSocket = Object.assign(new MiniEmitter(), {
+      destroyed: false,
+      written: [] as Uint8Array[],
+      write(buf: Uint8Array) {
+        this.written.push(buf);
+      },
+      end() {
+        this.destroyed = true;
+      }
+    });
+    const ws = new wsMod.SimpleWebSocket(fakeSocket);
+    const received: string[] = [];
+    ws.on('message', (txt: string) => received.push(txt));
+
+    const shortMsg = '{"type":"HELLO"}';
+    const longMsg = 'A'.repeat(300);
+    fakeSocket.emit('data', buildMaskedClientTextFrame(shortMsg));
+    fakeSocket.emit('data', buildMaskedClientTextFrame(longMsg));
+
+    expect(received).toEqual([shortMsg, longMsg]);
+  });
+
+  it('formats OpenAI messages and computes incremental SSE deltas', () => {
+    expect(formatMod.formatOpenAIMessagesToPrompt([{ role: 'user', content: 'Hello' }])).toBe('Hello');
+    expect(
+      formatMod.formatOpenAIMessagesToPrompt([
+        { role: 'system', content: 'Be terse.' },
+        { role: 'user', content: [{ type: 'text', text: 'Explain MV3.' }] }
+      ])
+    ).toBe('[System]\nBe terse.\n\n[User]\nExplain MV3.');
+    expect(formatMod.computeIncrementalDelta('Hello', 'Hello world')).toBe(' world');
+  });
+});
+
+describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
+  it('enforces Bearer auth and returns 503 when extension is disconnected', async () => {
+    const daemon = daemonMod.createBridgeDaemon({ port: 18765, token: 'token-abc', ephemeral: true, minIntervalMs: 5 });
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+
+    const unauth = await invoke('/v1/models');
+    expect(unauth.status).toBe(401);
+
+    const models = await invoke('/v1/models', { headers: { Authorization: 'Bearer token-abc' } });
+    expect(models.status).toBe(200);
+    const modelsJson = (await models.json()) as { data: Array<{ id: string }> };
+    expect(modelsJson.data.map((m) => m.id)).toContain('gemini-web');
+
+    const res = await invoke('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-abc' },
+      body: JSON.stringify({ model: 'gemini-web', messages: [{ role: 'user', content: 'Hi' }] })
+    });
+    expect(res.status).toBe(503);
+  });
+
+  it('handles OpenAI non-streaming, SSE streaming, secret blocking, and FIFO serialization', async () => {
+    const token = 'token-xyz';
+    const daemon = daemonMod.createBridgeDaemon({ port: 18765, token, ephemeral: true, minIntervalMs: 10 });
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+    const dispatchOrder: string[] = [];
+
+    const mockWs = createMockExtensionSocket((sendToDaemon, msg) => {
+      dispatchOrder.push(msg.prompt);
+      sendToDaemon({ type: 'TASK_ACCEPTED', requestId: msg.requestId, taskId: `t_${msg.requestId}` });
+      setTimeout(() => {
+        sendToDaemon({
+          type: 'TASK_CHUNK',
+          requestId: msg.requestId,
+          taskId: `t_${msg.requestId}`,
+          text: `Echo: ${msg.prompt.slice(0, 4)}`
+        });
+      }, 10);
+      setTimeout(() => {
+        sendToDaemon({
+          type: 'TASK_DONE',
+          requestId: msg.requestId,
+          taskId: `t_${msg.requestId}`,
+          finalText: `Echo: ${msg.prompt}`,
+          modelLabel: 'Gemini 2.5 Pro'
+        });
+      }, 25);
+    });
+    daemon.attachExtensionSocket(mockWs);
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+
+    // Secret blocking check
+    const secretRes = await invoke('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        model: 'gemini-web',
+        messages: [{ role: 'user', content: `Here is my key ${'sk-' + '1234567890abcdefghij'}` }]
+      })
+    });
+    expect(secretRes.status).toBe(400);
+
+    // Concurrent requests should execute strictly in FIFO order
+    const [r1, r2] = (await Promise.all([
+      invoke('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: 'gemini-web', messages: [{ role: 'user', content: 'FIRST_REQ' }] })
+      }).then((r) => r.json()),
+      invoke('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: 'gemini-web', messages: [{ role: 'user', content: 'SECOND_REQ' }] })
+      }).then((r) => r.json())
+    ])) as Array<{ choices: Array<{ message: { content: string } }> }>;
+
+    expect(r1?.choices[0]?.message.content).toBe('Echo: FIRST_REQ');
+    expect(r2?.choices[0]?.message.content).toBe('Echo: SECOND_REQ');
+    expect(dispatchOrder).toEqual(['FIRST_REQ', 'SECOND_REQ']);
+
+    // SSE streaming check
+    const streamRes = await invoke('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        model: 'gemini-web',
+        stream: true,
+        messages: [{ role: 'user', content: 'STREAM_ME' }]
+      })
+    });
+    expect(streamRes.status).toBe(200);
+    const sseText = await streamRes.text();
+    expect(sseText).toContain('chat.completion.chunk');
+    expect(sseText).toContain('data: [DONE]');
+    const assembled = sseText
+      .split('\n\n')
+      .filter((block) => block.startsWith('data: {'))
+      .map((block) => JSON.parse(block.slice(6)) as { choices?: Array<{ delta?: { content?: string } }> })
+      .map((chunk) => chunk.choices?.[0]?.delta?.content ?? '')
+      .join('');
+    expect(assembled).toBe('Echo: STREAM_ME');
+
+    mockWs.close();
+  });
+
+  it('serves MCP JSON-RPC initialize, tools/list, gemini_bridge_status, and ask_gemini_web', async () => {
+    const token = 'token-mcp';
+    const daemon = daemonMod.createBridgeDaemon({ port: 18765, token, ephemeral: true, minIntervalMs: 5 });
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+
+    const mockWs = createMockExtensionSocket((sendToDaemon, msg) => {
+      sendToDaemon({
+        type: 'TASK_DONE',
+        requestId: msg.requestId,
+        taskId: `t_${msg.requestId}`,
+        finalText: `MCP Reply for: ${msg.prompt} (newChat=${msg.newChat})`,
+        modelLabel: 'Gemini 2.5 Pro'
+      });
+    });
+    daemon.attachExtensionSocket(mockWs);
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+
+    const handleRpc = mcpMod.createMcpHandler(
+      { host: '127.0.0.1', port: 18765, token, authFilePath: '/tmp/test-auth.json' },
+      {
+        autoStart: false,
+        fetchImpl: (url: string, opts?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+          const parsed = new URL(url);
+          return invoke(parsed.pathname + parsed.search, opts);
+        }
+      }
+    );
+
+    const initRes = await handleRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    expect(initRes.result.serverInfo.name).toBe('gemini-web-bridge');
+
+    const listRes = await handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const toolNames = listRes.result.tools.map((t: { name: string }) => t.name);
+    expect(toolNames).toEqual(['ask_gemini_web', 'gemini_bridge_status']);
+
+    const statusRes = await handleRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'gemini_bridge_status', arguments: {} }
+    });
+    const statusJson = JSON.parse(statusRes.result.content[0].text);
+    expect(statusJson.extensionConnected).toBe(true);
+
+    const askRes = await handleRpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'ask_gemini_web', arguments: { prompt: 'Review this diff', new_chat: true } }
+    });
+    expect(askRes.result.isError).toBeUndefined();
+    expect(askRes.result.content[0].text).toBe('MCP Reply for: Review this diff (newChat=true)');
+
+    mockWs.close();
+  });
+});
+
+it('authenticates WebSocket without reflecting the credential and survives a reset', () => {
+  const daemon = daemonMod.createBridgeDaemon({ token: 'abc', ephemeral: true });
+  activeDaemons.push(daemon);
+  for (const credential of ['bad', '616263']) {
+    const writes: string[] = [];
+    const socket = Object.assign(new MiniEmitter(), {
+      write: (line: string) => writes.push(line),
+      destroy: () => undefined,
+      end: () => undefined
+    });
+    daemon.server.emit('upgrade', {
+      url: '/ws',
+      headers: {
+        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'sec-websocket-protocol': 'gemini-bridge, auth.' + credential
+      }
+    }, socket);
+    expect(writes[0]).not.toContain('auth.');
+    if (credential === 'bad') {
+      expect(writes[0]).toContain('401 Unauthorized');
+    } else {
+      expect(writes[0]).toContain('Sec-WebSocket-Protocol: gemini-bridge');
+      socket.emit('error', new Error('connection reset'));
+    }
+  }
+});
+
+it('refreshes auth for status and ask in the same MCP session without replaying a request', async () => {
+  const daemon = daemonMod.createBridgeDaemon({ token: 'current', ephemeral: true });
+  activeDaemons.push(daemon);
+  const invoke = createInMemoryHttpCall(daemon);
+  let submissions = 0;
+  const socket = createMockExtensionSocket((send, msg) => {
+    submissions++;
+    send({ type: 'TASK_DONE', requestId: msg.requestId, taskId: 'test', finalText: 'done' });
+  });
+  daemon.attachExtensionSocket(socket);
+  let token = 'stale';
+  const rpc = mcpMod.createMcpHandler(
+    () => ({ host: '127.0.0.1', port: 18765, token }),
+    { autoStart: false, fetchImpl: (url: string, opts: Parameters<typeof invoke>[1]) =>
+      invoke(new URL(url).pathname, opts) }
+  );
+  const call = async (name: string) => (await rpc({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { prompt: 'test' } }
+  })).result.content[0].text;
+  expect(JSON.parse(await call('gemini_bridge_status'))).toMatchObject({
+    extensionConnected: true, authenticated: false, authHttpStatus: 401, ready: false
+  });
+  expect(await call('ask_gemini_web')).toContain('401');
+  expect(submissions).toBe(0);
+  token = 'current';
+  expect(JSON.parse(await call('gemini_bridge_status'))).toMatchObject({
+    authenticated: true, authHttpStatus: 200, ready: true
+  });
+  expect(await call('ask_gemini_web')).toBe('done');
+  expect(submissions).toBe(1);
+});
