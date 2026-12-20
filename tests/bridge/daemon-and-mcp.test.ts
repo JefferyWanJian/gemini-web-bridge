@@ -699,3 +699,42 @@ it('maps split task error codes to HTTP statuses and emits sanitized failure log
     expect(combined).not.toContain(secret);
   }
 });
+
+it('preserves sanitized inject stats keys while stripping raw prompt/draft fields', () => {
+  const sanitized = daemonMod.sanitizeDiagnosticsForLog({
+    stage: 'inject',
+    reason: 'inject_verify_failed',
+    hasDraft: true,
+    draftMatches: true,
+    draftCleared: true,
+    promptLength: 120,
+    inputLength: 120,
+    promptLineCount: 4,
+    inputLineCount: 4,
+    injectReturnedOk: false,
+    injectMethod: 'none',
+    sendButtonFound: true,
+    sendButtonPresent: true,
+    sendButtonDisabled: true,
+    diffKind: 'whitespace_diff',
+    prompt: 'MUST_NOT_APPEAR_PROMPT',
+    draft: 'MUST_NOT_APPEAR_DRAFT'
+  });
+  expect(sanitized).toEqual({
+    stage: 'inject',
+    reason: 'inject_verify_failed',
+    hasDraft: true,
+    draftMatches: true,
+    draftCleared: true,
+    promptLength: 120,
+    inputLength: 120,
+    promptLineCount: 4,
+    inputLineCount: 4,
+    injectReturnedOk: false,
+    injectMethod: 'none',
+    sendButtonFound: true,
+    sendButtonPresent: true,
+    sendButtonDisabled: true,
+    diffKind: 'whitespace_diff'
+  });
+});

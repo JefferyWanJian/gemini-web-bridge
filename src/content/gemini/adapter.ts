@@ -9,7 +9,18 @@ import {
 } from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
 import { GeminiRoute, pageId, sanitizeUrl } from '../../shared/conversation';
-import { isButtonEnabled, readInputText, injectTextAndVerify, randomDelayMs, reliableClick } from './human-sim';
+import {
+  classifyTextDiff,
+  clearInputElement,
+  countTextLines,
+  InjectResult,
+  injectTextAndVerifyAsync,
+  isButtonEnabled,
+  normalizeComparableText,
+  randomDelayMs,
+  readInputText,
+  reliableClick
+} from './human-sim';
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
@@ -64,10 +75,84 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class GeminiAdapter {
   private readonly doc: Document;
   private readonly getUrl: () => string;
+  // Tracks ONLY a bridge-injected prompt whose pre-submit cleanup failed before click.
+  // Cleared immediately upon successful clear or right before reliableClick(sendBtn).
+  private lastUnsubmittedInject: {
+    routeKey: string;
+    normalizedPrompt: string;
+    element: HTMLElement;
+  } | null = null;
 
   constructor(doc: Document = document, getUrl: () => string = () => window.location.href) {
     this.doc = doc;
     this.getUrl = getUrl;
+  }
+
+  private routeKey(route: GeminiRoute | undefined): string {
+    return route ? `${route.accountIndex}:${route.id ?? 'new'}` : 'unrouted';
+  }
+
+  private buildTextDiagnostics(
+    prompt: string,
+    rawDraft: string | null,
+    extra?: {
+      injectReturnedOk?: boolean;
+      injectMethod?: InjectResult['method'];
+      sendButtonFound?: boolean;
+      sendButtonDisabled?: boolean | null;
+      draftCleared?: boolean;
+    }
+  ): Record<string, unknown> {
+    const actual = rawDraft ?? '';
+    return {
+      promptLength: prompt.length,
+      inputLength: actual.length,
+      promptLineCount: countTextLines(prompt),
+      inputLineCount: countTextLines(actual),
+      diffKind: classifyTextDiff(prompt, actual),
+      ...(extra?.injectReturnedOk !== undefined ? { injectReturnedOk: extra.injectReturnedOk } : {}),
+      ...(extra?.injectMethod !== undefined ? { injectMethod: extra.injectMethod } : {}),
+      ...(extra?.sendButtonFound !== undefined ? { sendButtonFound: extra.sendButtonFound } : {}),
+      ...(extra?.sendButtonDisabled !== undefined ? { sendButtonDisabled: extra.sendButtonDisabled } : {}),
+      ...(extra?.draftCleared !== undefined ? { draftCleared: extra.draftCleared } : {})
+    };
+  }
+
+  private buildDraftError(
+    route: GeminiRoute,
+    stage: string,
+    prompt: string,
+    rawDraft: string
+  ): GeminiAdapterError {
+    const snap = this.inspectRouteState(route, stage, prompt);
+    const matches = snap.draftMatches === true;
+    return new GeminiAdapterError('DRAFT_PRESENT', 'Gemini 输入框存在残留草稿，已阻止发送', {
+      ...snap.diagnostics,
+      ...this.buildTextDiagnostics(prompt, rawDraft),
+      reason: matches ? 'draft_matches_prompt' : 'draft_present'
+    });
+  }
+
+  private tryClearOwnedLeftover(route: GeminiRoute, input: HTMLElement, prompt: string): boolean {
+    const owned = this.lastUnsubmittedInject;
+    if (!owned) return false;
+    const current = readInputText(input);
+    if (!current) {
+      this.lastUnsubmittedInject = null;
+      return true;
+    }
+    const sameRoute = owned.routeKey === this.routeKey(route);
+    const sameElement = owned.element === input && input.isConnected;
+    const samePrompt = normalizeComparableText(current) === owned.normalizedPrompt;
+    const matchesRequest = normalizeComparableText(prompt) === owned.normalizedPrompt;
+    if (!sameRoute || !sameElement || !samePrompt || !matchesRequest) {
+      return false;
+    }
+    const cleared = clearInputElement(input);
+    if (cleared) {
+      this.lastUnsubmittedInject = null;
+    }
+    return cleared;
   }
 
   detectModelLabel(): string {
@@ -167,9 +252,10 @@ export class GeminiAdapter {
     const userQueryCount = this.doc.querySelectorAll('user-query').length;
     const rawDraft = input ? readInputText(input) : null;
     const hasDraft = rawDraft === null ? null : rawDraft.length > 0;
-    const normalize = (s: string) => s.replace(/\s+/g, '');
     const draftMatches =
-      rawDraft === null || prompt === undefined ? null : normalize(rawDraft) === normalize(prompt);
+      rawDraft === null || prompt === undefined
+        ? null
+        : normalizeComparableText(rawDraft) === normalizeComparableText(prompt);
     const diagnostics: Record<string, unknown> = {
       stage,
       expectedId: route?.id ?? null,
@@ -464,11 +550,9 @@ export class GeminiAdapter {
       if (!input) {
         throw this.createRouteReadinessError(route, 'pre_model_switch', undefined, prompt);
       }
-      if (readInputText(input)) {
-        throw new GeminiAdapterError('DRAFT_PRESENT', 'Gemini 输入框存在残留草稿，已阻止发送', {
-          ...this.inspectRouteState(route, 'pre_model_switch', prompt).diagnostics,
-          reason: 'draft_present'
-        });
+      const preSwitchDraft = readInputText(input);
+      if (preSwitchDraft && !this.tryClearOwnedLeftover(route, input, prompt)) {
+        throw this.buildDraftError(route, 'pre_model_switch', prompt, preSwitchDraft);
       }
       await this.selectModel(route, opts.signal);
     }
@@ -497,65 +581,199 @@ export class GeminiAdapter {
       if (ready !== inputHit.element) {
         throw this.createRouteReadinessError(route, 'pre_inject', inputHit.element, prompt);
       }
-      if (readInputText(inputHit.element)) {
-        throw new GeminiAdapterError('DRAFT_PRESENT', 'Gemini 输入框存在残留草稿，已阻止发送', {
-          ...this.inspectRouteState(route, 'pre_inject', prompt).diagnostics,
-          reason: 'draft_present'
-        });
+      const existingDraft = readInputText(inputHit.element);
+      if (existingDraft && !this.tryClearOwnedLeftover(route, inputHit.element, prompt)) {
+        throw this.buildDraftError(route, 'pre_inject', prompt, existingDraft);
       }
     }
-    const injected = injectTextAndVerify(inputHit.element, getSendBtn, prompt);
-    if (!injected.ok) {
-      throw new GeminiAdapterError('INJECT_VERIFY_FAILED', injected.reason ?? 'Gemini 输入框状态未同步', {
-        ...this.inspectRouteState(route, 'inject', prompt).diagnostics,
-        reason: 'inject_verify_failed'
+
+    const wasEmptyBeforeInject = readInputText(inputHit.element).length === 0;
+    let bridgeInjected = false;
+    let submitted = false;
+    let injectResult: InjectResult | null = null;
+    const cleanupUnsubmitted = (): boolean => {
+      if (submitted || !bridgeInjected || !wasEmptyBeforeInject) {
+        return false;
+      }
+      if (!inputHit.element.isConnected) {
+        return false;
+      }
+      if (route && pageId(this.getUrl(), route.accountIndex) !== route.id) {
+        return false;
+      }
+      if (this.isStopButtonVisible()) {
+        return false;
+      }
+      const cleared = clearInputElement(inputHit.element);
+      if (cleared) {
+        if (this.lastUnsubmittedInject?.element === inputHit.element) {
+          this.lastUnsubmittedInject = null;
+        }
+        bridgeInjected = false;
+      } else {
+        this.lastUnsubmittedInject = {
+          routeKey: this.routeKey(route),
+          normalizedPrompt: normalizeComparableText(prompt),
+          element: inputHit.element
+        };
+      }
+      return cleared;
+    };
+
+    if (wasEmptyBeforeInject) {
+      bridgeInjected = true;
+    }
+
+    let sendBtn: HTMLElement | null = null;
+    try {
+      injectResult = await injectTextAndVerifyAsync(inputHit.element, getSendBtn, prompt, {
+        signal: opts.signal
       });
-    }
-
-    const [minDelay, maxDelay] = opts.humanDelayRange ?? [
-      LIMITS.HUMAN_DELAY_MIN_MS,
-      LIMITS.HUMAN_DELAY_MAX_MS
-    ];
-    await sleep(randomDelayMs(minDelay, maxDelay), opts.signal);
-
-    const sendBtn = getSendBtn();
-    if (!sendBtn) {
-      throw new GeminiAdapterError('SELECTOR_FAILED', '发送按钮不可用');
-    }
-    const normalize = (s: string) => s.replace(/\s+/g, '');
-    if (route) {
       if (opts.signal.aborted) {
+        const snap = this.inspectRouteState(route, 'inject', prompt);
+        const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+        const draftCleared = cleanupUnsubmitted();
         throw new GeminiAdapterError('CANCELLED', '任务已取消', {
-          ...this.inspectRouteState(route, 'pre_submit', prompt).diagnostics,
+          ...snap.diagnostics,
+          ...this.buildTextDiagnostics(prompt, rawDraft, {
+            injectReturnedOk: injectResult.ok,
+            injectMethod: injectResult.method,
+            sendButtonFound: injectResult.sendButtonFound,
+            sendButtonDisabled: injectResult.sendButtonDisabled,
+            draftCleared
+          }),
           reason: 'signal_aborted'
         });
       }
-      const ready = readyInput('pre_submit');
-      if (ready !== inputHit.element) {
-        throw this.createRouteReadinessError(route, 'pre_submit', inputHit.element, prompt);
-      }
-      if (!isButtonEnabled(sendBtn)) {
-        throw new GeminiAdapterError('INPUT_NOT_READY', '发送按钮当前不可点击', {
-          ...this.inspectRouteState(route, 'pre_submit', prompt).diagnostics,
-          reason: 'send_button_disabled',
-          sendButtonPresent: true,
-          sendButtonDisabled: true
+      if (!injectResult.ok) {
+        const snap = this.inspectRouteState(route, 'inject', prompt);
+        const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+        const draftCleared = cleanupUnsubmitted();
+        throw new GeminiAdapterError('INJECT_VERIFY_FAILED', injectResult.reason ?? 'Gemini 输入框状态未同步', {
+          ...snap.diagnostics,
+          ...this.buildTextDiagnostics(prompt, rawDraft, {
+            injectReturnedOk: false,
+            injectMethod: injectResult.method,
+            sendButtonFound: injectResult.sendButtonFound,
+            sendButtonDisabled: injectResult.sendButtonDisabled,
+            draftCleared
+          }),
+          ...(injectResult.sendButtonFound !== undefined
+            ? { sendButtonPresent: injectResult.sendButtonFound }
+            : {}),
+          reason: 'inject_verify_failed'
         });
       }
-      if (normalize(readInputText(inputHit.element)) !== normalize(prompt)) {
-        throw new GeminiAdapterError('INJECT_VERIFY_FAILED', '发送前输入框文本校验未通过，已阻止发送', {
-          ...this.inspectRouteState(route, 'pre_submit', prompt).diagnostics,
-          reason: 'prompt_text_mismatch',
-          draftMatches: false
+
+      const [minDelay, maxDelay] = opts.humanDelayRange ?? [
+        LIMITS.HUMAN_DELAY_MIN_MS,
+        LIMITS.HUMAN_DELAY_MAX_MS
+      ];
+      await sleep(randomDelayMs(minDelay, maxDelay), opts.signal);
+
+      sendBtn = getSendBtn();
+      if (!sendBtn) {
+        const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+        const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+        const draftCleared = cleanupUnsubmitted();
+        throw new GeminiAdapterError('SELECTOR_FAILED', '发送按钮不可用', {
+          ...snap.diagnostics,
+          ...this.buildTextDiagnostics(prompt, rawDraft, {
+            injectReturnedOk: true,
+            injectMethod: injectResult.method,
+            sendButtonFound: false,
+            sendButtonDisabled: null,
+            draftCleared
+          }),
+          sendButtonPresent: false,
+          reason: 'send_button_missing'
         });
       }
+      if (route) {
+        if (opts.signal.aborted) {
+          const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+          const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+          const draftCleared = cleanupUnsubmitted();
+          throw new GeminiAdapterError('CANCELLED', '任务已取消', {
+            ...snap.diagnostics,
+            ...this.buildTextDiagnostics(prompt, rawDraft, {
+              injectReturnedOk: true,
+              injectMethod: injectResult.method,
+              sendButtonFound: true,
+              sendButtonDisabled: !isButtonEnabled(sendBtn),
+              draftCleared
+            }),
+            reason: 'signal_aborted'
+          });
+        }
+        const ready = readyInput('pre_submit');
+        if (ready !== inputHit.element) {
+          const err = this.createRouteReadinessError(route, 'pre_submit', inputHit.element, prompt);
+          cleanupUnsubmitted();
+          throw err;
+        }
+        if (!isButtonEnabled(sendBtn)) {
+          const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+          const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+          const draftCleared = cleanupUnsubmitted();
+          throw new GeminiAdapterError('INPUT_NOT_READY', '发送按钮当前不可点击', {
+            ...snap.diagnostics,
+            ...this.buildTextDiagnostics(prompt, rawDraft, {
+              injectReturnedOk: true,
+              injectMethod: injectResult.method,
+              sendButtonFound: true,
+              sendButtonDisabled: true,
+              draftCleared
+            }),
+            reason: 'send_button_disabled',
+            sendButtonPresent: true,
+            sendButtonDisabled: true
+          });
+        }
+        const preSubmitDraft = readInputText(inputHit.element);
+        if (normalizeComparableText(preSubmitDraft) !== normalizeComparableText(prompt)) {
+          const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+          const draftCleared = cleanupUnsubmitted();
+          throw new GeminiAdapterError('INJECT_VERIFY_FAILED', '发送前输入框文本校验未通过，已阻止发送', {
+            ...snap.diagnostics,
+            ...this.buildTextDiagnostics(prompt, preSubmitDraft, {
+              injectReturnedOk: true,
+              injectMethod: injectResult.method,
+              sendButtonFound: true,
+              sendButtonDisabled: false,
+              draftCleared
+            }),
+            sendButtonPresent: true,
+            reason: 'prompt_text_mismatch',
+            draftMatches: false
+          });
+        }
+      }
+      if (route?.switchModel && !this.matchesModel(this.modelButton(), route.switchModel)) {
+        const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+        const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
+        const draftCleared = cleanupUnsubmitted();
+        throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '发送前模型已变化', {
+          ...snap.diagnostics,
+          ...this.buildTextDiagnostics(prompt, rawDraft, {
+            injectReturnedOk: true,
+            injectMethod: injectResult.method,
+            sendButtonFound: Boolean(sendBtn),
+            sendButtonDisabled: sendBtn ? !isButtonEnabled(sendBtn) : null,
+            draftCleared
+          }),
+          reason: 'model_changed_before_submit'
+        });
+      }
+    } catch (err) {
+      // Covers abort during sleep or any unexpected throw strictly before submit.
+      cleanupUnsubmitted();
+      throw err;
     }
-    if (route?.switchModel && !this.matchesModel(this.modelButton(), route.switchModel)) {
-      throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '发送前模型已变化', {
-        ...this.inspectRouteState(route, 'pre_submit', prompt).diagnostics,
-        reason: 'model_changed_before_submit'
-      });
-    }
+
+    // Point of no return: never auto-clear or auto-retry past this line.
+    submitted = true;
+    this.lastUnsubmittedInject = null;
     reliableClick(sendBtn);
     let candidate: string | undefined;
     let actual: string | undefined;
@@ -588,7 +806,7 @@ export class GeminiAdapter {
               extra: { userQueryCount: turns.length }
             };
           }
-          if (normalize(this.extractUserQueryText(turns[0])) !== normalize(prompt)) {
+          if (normalizeComparableText(this.extractUserQueryText(turns[0])) !== normalizeComparableText(prompt)) {
             return {
               ok: false,
               code: 'POST_SUBMIT_VERIFY_FAILED',

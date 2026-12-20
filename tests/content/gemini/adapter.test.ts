@@ -1,7 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import geminiHtml from '../../fixtures/gemini-dom.html?raw';
 import { detectAuthAndErrorState, extractCleanMarkdown } from '../../../src/content/gemini/extractor';
-import { injectTextAndVerify, randomDelayMs } from '../../../src/content/gemini/human-sim';
+import {
+  clearInputElement,
+  injectTextAndVerify,
+  injectTextAndVerifyAsync,
+  normalizeComparableText,
+  randomDelayMs,
+  readInputText
+} from '../../../src/content/gemini/human-sim';
 import { GeminiAdapter, GeminiAdapterError } from '../../../src/content/gemini/adapter';
 
 describe('Gemini adapter, injector & clean markdown extractor', () => {
@@ -1082,5 +1089,402 @@ describe('model selection in a verified conversation', () => {
     await vi.advanceTimersByTimeAsync(1000);
     await check;
     expect(sendClick).not.toHaveBeenCalled();
+  });
+});
+
+describe('inject synchronization, Quill normalization, cleanup & safe diagnostics', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const id = '2ea905a6947d9480';
+  const url = `https://gemini.google.com/u/0/app/${id}`;
+
+  it('reads Quill <p>, <p><br></p>, NBSP, CRLF and zero-width chars consistently', () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+
+    // Empty Quill placeholder paragraph and zero-width-only content must read empty
+    const emptyP = doc.createElement('p');
+    emptyP.append(doc.createElement('br'));
+    editor.replaceChildren(emptyP);
+    expect(readInputText(editor)).toBe('');
+
+    const zwP = doc.createElement('p');
+    zwP.textContent = '\u200b\ufeff';
+    editor.replaceChildren(zwP);
+    expect(readInputText(editor)).toBe('');
+
+    // Multi-line Quill content with NBSP, blank line, and ZWSP
+    const p1 = doc.createElement('p');
+    p1.textContent = '第一行\u00a0内容';
+    const blank = doc.createElement('p');
+    blank.append(doc.createElement('br'));
+    const p2 = doc.createElement('p');
+    p2.textContent = '第二行\u200b内容';
+    editor.replaceChildren(p1, blank, p2);
+
+    expect(readInputText(editor)).toBe('第一行 内容\n\n第二行内容');
+    expect(normalizeComparableText(readInputText(editor))).toBe(
+      normalizeComparableText('第一行 内容\r\n\r\n第二行内容\r\n')
+    );
+  });
+
+  it('waits for async send button enablement without cascading to nativeSetter/paste', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    sendBtn.disabled = true;
+
+    const pasteListener = vi.fn();
+    editor.addEventListener('paste', pasteListener);
+
+    const execCommand = vi.fn((cmd: string, _ui?: boolean, value?: string) => {
+      if (cmd === 'insertText' && typeof value === 'string') {
+        // Simulate Quill inserting <p> with NBSP + ZWSP while Angular enables sendBtn 150ms later
+        const p1 = doc.createElement('p');
+        p1.textContent = '第一行\u00a0测试';
+        const p2 = doc.createElement('p');
+        p2.textContent = '第二行\u200b测试';
+        editor.replaceChildren(p1, p2);
+        setTimeout(() => {
+          sendBtn.disabled = false;
+        }, 150);
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(doc, 'execCommand', { value: execCommand, configurable: true });
+
+    const onClick = vi.fn(() => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'async ok';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+      editor.replaceChildren();
+    });
+    sendBtn.addEventListener('click', onClick);
+
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('第一行 测试\r\n第二行测试', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [20, 20],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await result).toBe('async ok');
+    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(pasteListener).not.toHaveBeenCalled();
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears previous attempt output before paste fallback so text is never duplicated', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    // Start with disabled button so execCommand/nativeSetter wait and fall through;
+    // only paste enables the button and appends to whatever is currently inside editor.
+    sendBtn.disabled = true;
+
+    const execCommand = vi.fn((cmd: string, _ui?: boolean, value?: string) => {
+      if (cmd === 'insertText' && typeof value === 'string') {
+        editor.textContent = value;
+        return true;
+      }
+      if (cmd === 'delete') {
+        editor.replaceChildren();
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(doc, 'execCommand', { value: execCommand, configurable: true });
+
+    let lengthAtPaste = -1;
+    editor.addEventListener('paste', (evt) => {
+      lengthAtPaste = readInputText(editor).length;
+      const text = (evt as ClipboardEvent).clipboardData?.getData('text/plain') ?? 'hello paste';
+      // Appending intentionally to verify clear ran before paste
+      editor.textContent = readInputText(editor) + text;
+      sendBtn.disabled = false;
+    });
+
+    const promise = injectTextAndVerifyAsync(editor, () => sendBtn, 'hello paste', {
+      pollIntervalMs: 10,
+      attemptWaitMs: 20,
+      finalAttemptWaitMs: 40
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    const res = await promise;
+
+    expect(lengthAtPaste).toBe(0);
+    expect(res).toMatchObject({ ok: true, method: 'paste', textMatches: true });
+    expect(readInputText(editor)).toBe('hello paste');
+  });
+
+  it('clears bridge-injected draft on inject failure and emits sanitized stats diagnostics', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    sendBtn.disabled = true;
+
+    const secretPrompt = 'SECRET_MULTI\nLINE_PROMPT';
+    const adapter = new GeminiAdapter(doc, () => url);
+    const first = adapter.sendAndStream(secretPrompt, {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    const caught = first.then(
+      () => null,
+      (err: unknown) => err as GeminiAdapterError
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    const err = await caught;
+
+    expect(err?.code).toBe('INJECT_VERIFY_FAILED');
+    expect(err?.diagnostics).toMatchObject({
+      stage: 'inject',
+      reason: 'inject_verify_failed',
+      hasDraft: true,
+      draftMatches: true,
+      draftCleared: true,
+      injectReturnedOk: false,
+      injectMethod: 'none',
+      sendButtonFound: true,
+      sendButtonDisabled: true,
+      promptLength: secretPrompt.length,
+      inputLength: secretPrompt.length,
+      promptLineCount: 2,
+      inputLineCount: 2
+    });
+    expect(JSON.stringify(err?.diagnostics ?? {})).not.toContain('SECRET_MULTI');
+    expect(JSON.stringify(err?.diagnostics ?? {})).not.toContain('LINE_PROMPT');
+    // Crucial: leftover draft was cleared so next call does NOT deadlock on 409 DRAFT_PRESENT
+    expect(readInputText(editor)).toBe('');
+
+    // Re-enable button and send next call on the same adapter/DOM
+    sendBtn.disabled = false;
+    sendBtn.addEventListener('click', () => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'recovered after inject failure';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+      editor.replaceChildren();
+    });
+    const second = adapter.sendAndStream('next prompt', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await second).toBe('recovered after inject failure');
+  });
+
+  it('clears bridge-injected draft on pre_submit mismatch so next request is not deadlocked', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    const adapter = new GeminiAdapter(doc, () => url);
+
+    const first = adapter.sendAndStream('SECRET_ORIG', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [20, 20],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    const caught = first.then(
+      () => null,
+      (err: unknown) => err as GeminiAdapterError
+    );
+    await vi.advanceTimersByTimeAsync(5);
+    editor.textContent = 'SECRET_ORIGSECRET_ORIG';
+    await vi.advanceTimersByTimeAsync(50);
+    const err = await caught;
+
+    expect(err?.code).toBe('INJECT_VERIFY_FAILED');
+    expect(err?.diagnostics).toMatchObject({
+      stage: 'pre_submit',
+      reason: 'prompt_text_mismatch',
+      draftMatches: false,
+      draftCleared: true,
+      injectReturnedOk: true,
+      sendButtonFound: true,
+      sendButtonDisabled: false,
+      diffKind: 'length_diff',
+      promptLength: 'SECRET_ORIG'.length,
+      inputLength: 'SECRET_ORIGSECRET_ORIG'.length
+    });
+    expect(JSON.stringify(err?.diagnostics ?? {})).not.toContain('SECRET_ORIG');
+    expect(readInputText(editor)).toBe('');
+
+    sendBtn.addEventListener('click', () => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'recovered after pre_submit mismatch';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+      editor.replaceChildren();
+    });
+    const second = adapter.sendAndStream('follow-up', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await second).toBe('recovered after pre_submit mismatch');
+  });
+
+  it('preserves user mismatched draft and unknown-origin matching draft without deleting or sending', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const click = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', click);
+
+    // Case 1: user handwritten mismatched draft
+    editor.textContent = 'USER_SECRET_DRAFT';
+    const adapter = new GeminiAdapter(doc, () => url);
+    const mismatchErr = await adapter
+      .sendAndStream('BRIDGE_SECRET_PROMPT', {
+        route: { id, accountIndex: 0 },
+        newChat: false,
+        signal: new AbortController().signal,
+        onDelta: vi.fn(),
+        humanDelayRange: [10, 10]
+      })
+      .then(() => null, (e: unknown) => e as GeminiAdapterError);
+
+    expect(mismatchErr?.code).toBe('DRAFT_PRESENT');
+    expect(mismatchErr?.diagnostics).toMatchObject({
+      stage: 'pre_inject',
+      reason: 'draft_present',
+      hasDraft: true,
+      draftMatches: false,
+      diffKind: 'length_diff',
+      promptLength: 'BRIDGE_SECRET_PROMPT'.length,
+      inputLength: 'USER_SECRET_DRAFT'.length
+    });
+    expect(readInputText(editor)).toBe('USER_SECRET_DRAFT');
+    expect(JSON.stringify(mismatchErr?.diagnostics ?? {})).not.toContain('USER_SECRET_DRAFT');
+    expect(JSON.stringify(mismatchErr?.diagnostics ?? {})).not.toContain('BRIDGE_SECRET_PROMPT');
+
+    // Case 2: unknown-origin draft that happens to match prompt
+    editor.textContent = 'SAME_PROMPT_SECRET';
+    const sameErr = await adapter
+      .sendAndStream('SAME_PROMPT_SECRET', {
+        route: { id, accountIndex: 0 },
+        newChat: false,
+        signal: new AbortController().signal,
+        onDelta: vi.fn(),
+        humanDelayRange: [10, 10]
+      })
+      .then(() => null, (e: unknown) => e as GeminiAdapterError);
+
+    expect(sameErr?.code).toBe('DRAFT_PRESENT');
+    expect(sameErr?.diagnostics).toMatchObject({
+      stage: 'pre_inject',
+      reason: 'draft_matches_prompt',
+      hasDraft: true,
+      draftMatches: true,
+      diffKind: 'none'
+    });
+    expect(readInputText(editor)).toBe('SAME_PROMPT_SECRET');
+    expect(click).not.toHaveBeenCalled();
+
+    expect(clearInputElement(editor)).toBe(true);
+    expect(readInputText(editor)).toBe('');
+  });
+
+  it('recovers when a previous failed inject could not clear and the exact same prompt is retried', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const editor = doc.querySelector('.ql-editor') as HTMLElement;
+    const sendBtn = doc.querySelector('.send-button') as HTMLButtonElement;
+    sendBtn.disabled = true;
+
+    const origReplaceChildren = editor.replaceChildren.bind(editor);
+    let blockClear = true;
+    editor.replaceChildren = (...nodes: (Node | string)[]) => {
+      if (blockClear) {
+        return;
+      }
+      origReplaceChildren(...nodes);
+    };
+
+    const adapter = new GeminiAdapter(doc, () => url);
+    const first = adapter.sendAndStream('retry-owned-prompt', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    const caught = first.then(() => null, (e: unknown) => e as GeminiAdapterError);
+    await vi.advanceTimersByTimeAsync(2000);
+    const err = await caught;
+    expect(err?.code).toBe('INJECT_VERIFY_FAILED');
+    expect(err?.diagnostics?.draftCleared).toBe(false);
+    expect(readInputText(editor)).toBe('retry-owned-prompt');
+
+    // Different prompt must NOT clear the owned leftover
+    const otherErr = await adapter
+      .sendAndStream('different-prompt', {
+        route: { id, accountIndex: 0 },
+        newChat: false,
+        signal: new AbortController().signal,
+        onDelta: vi.fn(),
+        humanDelayRange: [10, 10]
+      })
+      .then(() => null, (e: unknown) => e as GeminiAdapterError);
+    expect(otherErr?.code).toBe('DRAFT_PRESENT');
+    expect(readInputText(editor)).toBe('retry-owned-prompt');
+
+    // Same prompt clears the owned leftover and succeeds once clear & sendBtn work
+    blockClear = false;
+    sendBtn.disabled = false;
+    sendBtn.addEventListener('click', () => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'owned leftover recovered';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+      origReplaceChildren();
+    });
+    const retry = adapter.sendAndStream('retry-owned-prompt', {
+      route: { id, accountIndex: 0 },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 10,
+      completionStableMs: 30
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await retry).toBe('owned leftover recovered');
   });
 });
