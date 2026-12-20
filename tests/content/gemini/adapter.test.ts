@@ -853,4 +853,130 @@ describe('model selection in a verified conversation', () => {
     await check;
     expect(sendClick).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { name: 'GeminiNeon -> 氦', initialText: 'GeminiNeon', initialAria: 'Gemini Neon', target: 'helium' as const, expectedText: 'Gemini氦', expectedAria: 'Gemini 氦' },
+    { name: 'Gemini氦 -> Neon', initialText: 'Gemini氦', initialAria: 'Gemini 氦', target: 'neon' as const, expectedText: 'GeminiNeon', expectedAria: 'Gemini Neon' }
+  ])('switches narrow popup button with unlinked gem-menu ($name)', async ({ initialText, initialAria, target, expectedText, expectedAria }) => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const button = doc.querySelector('bard-mode-switcher button') as HTMLElement;
+    button.textContent = initialText;
+    button.setAttribute('aria-label', `打开模式选择器，当前模式为“${initialAria}”`);
+    button.removeAttribute('aria-controls');
+    button.removeAttribute('aria-owns');
+    button.removeAttribute('aria-expanded');
+
+    const makeMenuItem = (labelText: string, sublabelText: string, selected = false) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const content = doc.createElement('gem-menu-item-content');
+      content.className = selected ? 'selected checkmark-only ng-star-inserted' : 'ng-star-inserted';
+      const labelContainer = doc.createElement('div');
+      labelContainer.className = 'label-container';
+      const label = doc.createElement('span');
+      label.className = 'label';
+      label.textContent = ` ${labelText} `;
+      const sublabel = doc.createElement('div');
+      sublabel.className = 'sublabel ng-star-inserted';
+      sublabel.textContent = sublabelText;
+      labelContainer.append(label, sublabel);
+      content.append(labelContainer);
+      item.append(content);
+      return item;
+    };
+
+    const menu = doc.createElement('gem-menu');
+    menu.setAttribute('role', 'menu');
+    menu.id = 'ng-menu-a20896-23';
+    const autoItem = makeMenuItem('自动', '根据需求调整回答');
+    const heliumItem = makeMenuItem('日常帮助', '氦', initialText === 'Gemini氦');
+    const neonItem = makeMenuItem('更深入的分析', 'Neon', initialText === 'GeminiNeon');
+    const carbonItem = makeMenuItem('代码和复杂工作', 'Carbon');
+    menu.append(autoItem, heliumItem, neonItem, carbonItem);
+
+    const onSelect = vi.fn((text: string, aria: string) => {
+      button.textContent = text;
+      button.setAttribute('aria-label', `打开模式选择器，当前模式为“${aria}”`);
+      menu.remove();
+    });
+    heliumItem.addEventListener('click', () => onSelect('Gemini氦', 'Gemini 氦'));
+    neonItem.addEventListener('click', () => onSelect('GeminiNeon', 'Gemini Neon'));
+
+    button.addEventListener('click', () => {
+      doc.body.append(menu);
+    });
+
+    const url = 'https://gemini.google.com/app/' + id;
+    const sendClick = vi.fn(() => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = `popup reply ${button.textContent}`;
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('narrow popup test', {
+      route: { id, accountIndex: 0, switchModel: target },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toBe(`popup reply ${expectedText}`);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(expectedText, expectedAria);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects narrow popup when two visible unlinked menus exist', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const button = doc.querySelector('bard-mode-switcher button') as HTMLElement;
+    button.textContent = 'GeminiNeon';
+    button.setAttribute('aria-label', '打开模式选择器，当前模式为“Gemini Neon”');
+    button.removeAttribute('aria-controls');
+    button.removeAttribute('aria-owns');
+    button.removeAttribute('aria-expanded');
+
+    const buildMenu = (menuId: string) => {
+      const menu = doc.createElement('gem-menu');
+      menu.setAttribute('role', 'menu');
+      menu.id = menuId;
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const sublabel = doc.createElement('div');
+      sublabel.className = 'sublabel';
+      sublabel.textContent = '氦';
+      item.append(sublabel);
+      menu.append(item);
+      return menu;
+    };
+
+    button.addEventListener('click', () => {
+      doc.body.append(buildMenu('ng-menu-1'), buildMenu('ng-menu-2'));
+    });
+
+    const sendClick = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const url = 'https://gemini.google.com/app/' + id;
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('two menus test', {
+      route: { id, accountIndex: 0, switchModel: 'helium' },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    const check = expect(result).rejects.toMatchObject({ code: 'MODEL_SWITCH_UNSUPPORTED' });
+    await vi.advanceTimersByTimeAsync(1000);
+    await check;
+    expect(sendClick).not.toHaveBeenCalled();
+  });
 });

@@ -84,7 +84,9 @@ export class GeminiAdapter {
 
   private matchesModelText(text: string, model: 'helium' | 'neon'): boolean {
     const label = text.trim();
-    return model === 'helium' ? /^(?:氦|helium)$/i.test(label) : /^neon$/i.test(label);
+    return model === 'helium'
+      ? /^(?:gemini\s*)?(?:氦|helium)$/i.test(label)
+      : /^(?:gemini\s*)?neon$/i.test(label);
   }
 
   private matchesModel(
@@ -93,8 +95,16 @@ export class GeminiAdapter {
     isMenuItem = false
   ): boolean {
     if (!element) return false;
-    const direct = (element.textContent || element.getAttribute('aria-label') || '').trim();
-    if (this.matchesModelText(direct, model)) return true;
+    const text = (element.textContent ?? '').trim();
+    if (text && this.matchesModelText(text, model)) return true;
+    const ariaLabel = (element.getAttribute('aria-label') ?? '').trim();
+    if (ariaLabel) {
+      if (this.matchesModelText(ariaLabel, model)) return true;
+      if (!isMenuItem) {
+        const quoted = /[“"]([^“”"]+)[”"]\s*$/.exec(ariaLabel)?.[1];
+        if (quoted && this.matchesModelText(quoted, model)) return true;
+      }
+    }
     if (!isMenuItem) return false;
     const clone = element.cloneNode(true) as HTMLElement;
     clone
@@ -146,8 +156,21 @@ export class GeminiAdapter {
         continue;
       }
       const controls = button.getAttribute('aria-controls') || button.getAttribute('aria-owns');
-      const menu = controls && this.doc.getElementById(controls);
-      if (!menu || !isElementVisible(menu)) continue;
+      let menu: HTMLElement | null = null;
+      if (controls) {
+        const linked = this.doc.getElementById(controls);
+        if (linked && isElementVisible(linked)) menu = linked;
+      } else {
+        const menus = Array.from(
+          this.doc.querySelectorAll<HTMLElement>('gem-menu[role="menu"], [role="menu"]')
+        ).filter(candidate =>
+          isElementVisible(candidate) &&
+          candidate.querySelector('[role="menuitemradio"]') !== null
+        );
+        if (menus.length > 1) throw unsupported();
+        menu = menus[0] ?? null;
+      }
+      if (!menu) continue;
       const items = Array.from(menu.querySelectorAll<HTMLElement>(
         '[role="menuitem"], [role="menuitemradio"], [role="option"]'
       )).filter(item => isElementVisible(item) && this.matchesModel(item, model, true));

@@ -11,7 +11,7 @@ import {
 import { ensureGeminiContentReady, isMissingReceiverError } from './content-readiness';
 import { LocalBridgeClient } from './local-bridge';
 import { ensureGeminiTab, isGeminiChatUrl } from './tab-manager';
-import { pageId } from '../shared/conversation';
+import { pageId, type GeminiRoute } from '../shared/conversation';
 import { SessionTaskStore } from './task-store';
 
 const GEMINI_ORIGIN = 'https://gemini.google.com';
@@ -91,9 +91,17 @@ function getReadinessApis() {
   };
 }
 
-async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<void> {
+async function waitForTabComplete(
+  tabId: number,
+  expectedRoute?: GeminiRoute,
+  timeoutMs = 15_000
+): Promise<void> {
   const current = await chrome.tabs.get(tabId).catch(() => null);
-  if (current?.status === 'complete') {
+  const targetReady =
+    current?.status === 'complete' &&
+    !current.pendingUrl &&
+    (!expectedRoute || pageId(current.url ?? '', expectedRoute.accountIndex) === expectedRoute.id);
+  if (targetReady) {
     return;
   }
   await new Promise<void>((resolve, reject) => {
@@ -106,12 +114,13 @@ async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<vo
       );
     }, timeoutMs);
 
-    const listener = (updatedId: number, info: chrome.tabs.TabChangeInfo) => {
-      if (updatedId === tabId && info.status === 'complete') {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+    const listener = (updatedId: number, info: chrome.tabs.TabChangeInfo, tab?: chrome.tabs.Tab) => {
+      if (updatedId !== tabId || info.status !== 'complete' || tab?.pendingUrl) {
+        return;
       }
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
     };
     chrome.tabs.onUpdated.addListener(listener);
   });
@@ -166,14 +175,14 @@ async function dispatchToGemini(
         ...(task.route ? { route: task.route, preferPopup: task.route.preferPopup } : {}),
         newChat: task.newChat,
         // Occluded popups can stall after the first response chunk on macOS.
-        focusPopup: task.trigger === 'local_bridge' && task.newChat
+        focusPopup: task.trigger === 'local_bridge'
       }
     );
     boundTabId = target.tabId;
     dispatchingGeminiTabs.add(target.tabId);
 
     await store.bindGeminiTab(task.taskId, target.tabId, target.mode);
-    await waitForTabComplete(target.tabId);
+    await waitForTabComplete(target.tabId, task.route);
 
     const readiness = await ensureGeminiContentReady(target.tabId, getReadinessApis());
     if (!readiness.ready) {

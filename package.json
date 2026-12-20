@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-bridge",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": true,
   "description": "Chrome MV3 extension + local MCP & OpenAI-compatible bridge for Gemini Web.",
   "type": "module",
