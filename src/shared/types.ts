@@ -13,6 +13,7 @@ export const LIMITS = {
   ALARM_PERIOD_MINUTES: 0.5, // Chrome 120+ supports 30s minimum period
   COMPLETION_STABLE_MS: 2500,
   PAGE_RESPONSE_TIMEOUT_MS: 20_000,
+  ATTACHMENT_EXTRACTION_TIMEOUT_MS: 15_000,
   OBSERVER_THROTTLE_MS: 200,
   SNAPSHOT_THROTTLE_MS: 250,
   HUMAN_DELAY_MIN_MS: 1200,
@@ -170,7 +171,12 @@ export type BridgeCommand =
     }
   | {
       type: 'GEMINI_ERROR';
-      payload: { taskId: string; code: BridgeErrorCode; message: string };
+      payload: {
+        taskId: string;
+        code: BridgeErrorCode;
+        message: string;
+        diagnostics?: Record<string, unknown>;
+      };
     }
   | {
       type: 'EXECUTE_ON_GEMINI';

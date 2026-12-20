@@ -54,6 +54,7 @@ export type ExtensionToDaemonMessage =
       taskId: string | null;
       code: BridgeErrorCode;
       message: string;
+      diagnostics?: Record<string, unknown>;
     }
   | {
       type: 'STATUS_REPORT';

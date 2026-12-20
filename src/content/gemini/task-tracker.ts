@@ -12,6 +12,7 @@ export type GeminiTaskOutcome =
       ok: false;
       code: BridgeErrorCode;
       message: string;
+      diagnostics?: Record<string, unknown>;
     };
 
 export type GeminiTaskBeginDecision =

@@ -479,7 +479,12 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           message.payload.code,
           message.payload.message
         );
-        localBridge.notifyError(message.payload.taskId, message.payload.code, message.payload.message);
+        localBridge.notifyError(
+          message.payload.taskId,
+          message.payload.code,
+          message.payload.message,
+          message.payload.diagnostics
+        );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);
         }

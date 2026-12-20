@@ -284,6 +284,10 @@ export function createBridgeDaemon(options = {}) {
     const next = pendingQueue.shift();
     activeRequest = next;
     lastDispatchAt = Date.now();
+    next.dispatchedAt = lastDispatchAt;
+    next.accepted = false;
+    next.chunksReceived = 0;
+    next.lastChunkAt = null;
 
     next.acceptTimer = setTimeout(() => {
       if (activeRequest?.requestId === next.requestId && !next.accepted) {
@@ -294,7 +298,16 @@ export function createBridgeDaemon(options = {}) {
           ok: false,
           error: Object.assign(
             new Error('Chrome 扩展未在限定时间内接单（扩展 Service Worker 可能失联或未响应）'),
-            { statusCode: 504, code: 'EXTENSION_NO_ACK' }
+            {
+              statusCode: 504,
+              code: 'EXTENSION_NO_ACK',
+              diagnostics: {
+                stage: 'accepting',
+                accepted: false,
+                elapsedMs: Date.now() - next.dispatchedAt,
+                extensionHealthy: isExtensionHealthy()
+              }
+            }
           )
         });
       }
@@ -305,11 +318,23 @@ export function createBridgeDaemon(options = {}) {
         if (isExtensionHealthy()) {
           extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
         }
+        const now = Date.now();
         finishActiveRequest({
           ok: false,
           error: Object.assign(
             new Error(`Gemini 生成超时（等待 ${next.timeoutMs}ms 未完成）`),
-            { statusCode: 504, code: 'TIMEOUT' }
+            {
+              statusCode: 504,
+              code: 'TIMEOUT',
+              diagnostics: {
+                stage: 'gemini',
+                accepted: Boolean(next.accepted),
+                chunksReceived: next.chunksReceived ?? 0,
+                elapsedMs: now - next.dispatchedAt,
+                lastChunkAgeMs: next.lastChunkAt === null ? null : now - next.lastChunkAt,
+                extensionHealthy: isExtensionHealthy()
+              }
+            }
           )
         });
       }
@@ -425,6 +450,8 @@ export function createBridgeDaemon(options = {}) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
           }
+          activeRequest.chunksReceived = (activeRequest.chunksReceived ?? 0) + 1;
+          activeRequest.lastChunkAt = Date.now();
           if (activeRequest.onChunk) {
             activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
           }
@@ -438,6 +465,7 @@ export function createBridgeDaemon(options = {}) {
           !activeRequest.settlingAttachments
         ) {
           activeRequest.settlingAttachments = true;
+          activeRequest.accepted = true;
           clearTimeout(activeRequest.timer);
           if (activeRequest.acceptTimer) {
             clearTimeout(activeRequest.acceptTimer);
@@ -483,7 +511,10 @@ export function createBridgeDaemon(options = {}) {
             msg.code === 'TIMEOUT' || msg.code === 'PAGE_UNRESPONSIVE' ? 504 : 502;
           const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
             statusCode,
-            code: msg.code || 'INTERNAL_ERROR'
+            code: msg.code || 'INTERNAL_ERROR',
+            ...(msg.diagnostics && typeof msg.diagnostics === 'object'
+              ? { diagnostics: msg.diagnostics }
+              : {})
           });
           finishActiveRequest({ ok: false, error: err });
         }
@@ -654,7 +685,8 @@ export function createBridgeDaemon(options = {}) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
           code: err.code || 'INTERNAL_ERROR',
-          error: err.message || String(err)
+          error: err.message || String(err),
+          ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
         });
       }
     }
@@ -826,7 +858,8 @@ export function createBridgeDaemon(options = {}) {
               error: {
                 message: err.message || String(err),
                 type: 'server_error',
-                code: err.code || 'internal_error'
+                code: err.code || 'internal_error',
+                ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
               }
             });
             writeSse('[DONE]');
@@ -839,7 +872,8 @@ export function createBridgeDaemon(options = {}) {
           error: {
             message: err.message || String(err),
             type: 'server_error',
-            code: err.code || 'internal_error'
+            code: err.code || 'internal_error',
+            ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
           }
         });
       }

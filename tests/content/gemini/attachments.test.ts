@@ -331,6 +331,25 @@ describe('Gemini assistant response attachment extractor', () => {
     expect(attachments[0]?.base64).toBeUndefined();
   });
 
+  it('times out a hanging in-page fetch instead of blocking extraction forever', async () => {
+    const doc = parse(`
+      <main>
+        <model-response>
+          <message-content>
+            <img src="blob:https://gemini.google.com/hanging.png" data-filename="hanging.png">
+          </message-content>
+        </model-response>
+      </main>
+    `);
+    const startedAt = Date.now();
+    const attachments = await extractAttachmentsFromResponse(
+      doc.querySelector('model-response')!,
+      { fetchImpl: (() => new Promise(() => undefined)) as unknown as AttachmentFetchFn, fetchTimeoutMs: 20 }
+    );
+    expect(attachments).toEqual([]);
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+  });
+
   it('safely skips fetch failures and invalid data URLs without throwing', async () => {
     const doc = parse(`
       <main>

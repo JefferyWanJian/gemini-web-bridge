@@ -37,6 +37,24 @@ describe('GeminiTaskTracker idempotency', () => {
     });
   });
 
+  it('keeps a new active task intact when an aborted old task finishes or replays', () => {
+    const tracker = new GeminiTaskTracker();
+    expect(tracker.begin('old_task')).toEqual({ action: 'start' });
+    expect(tracker.begin('new_task')).toEqual({ action: 'start' });
+    expect(tracker.active).toBe('new_task');
+
+    // The previous task aborts after the new task already became active.
+    tracker.finish('old_task', { ok: false, code: 'CANCELLED', message: 'aborted' });
+    expect(tracker.active).toBe('new_task');
+    expect(tracker.begin('new_task')).toEqual({ action: 'duplicate_active' });
+
+    // Replaying the cached old outcome must not overwrite the current active task.
+    const replay = tracker.begin('old_task');
+    expect(replay).toMatchObject({ action: 'replay' });
+    expect(tracker.active).toBe('new_task');
+    expect(tracker.begin('new_task')).toEqual({ action: 'duplicate_active' });
+  });
+
   it('starts a new task, clears active on abort, and bounds cached results', () => {
     const tracker = new GeminiTaskTracker(2);
     expect(tracker.begin('task_a')).toEqual({ action: 'start' });

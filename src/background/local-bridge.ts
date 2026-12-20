@@ -411,10 +411,22 @@ export class LocalBridgeClient {
     this.sendStatusReport();
   }
 
-  notifyError(taskId: string, code: BridgeErrorCode, message: string): void {
+  notifyError(
+    taskId: string,
+    code: BridgeErrorCode,
+    message: string,
+    diagnostics?: Record<string, unknown>
+  ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) return;
-    this.send({ type: 'TASK_ERROR', requestId, taskId, code, message });
+    this.send({
+      type: 'TASK_ERROR',
+      requestId,
+      taskId,
+      code,
+      message,
+      ...(diagnostics ? { diagnostics } : {})
+    });
     this.sendStatusReport();
   }
 

@@ -258,6 +258,11 @@ unset TOKEN
 
 #### 7.4 故障诊断与错误码
 
+- **完成判定**：同时跟踪回复文本与回复区媒体内容（图片 `img`/`generated-image`、Canvas 面板/编辑器、下载链接）；即使 Gemini 只返回图片/媒体而没有文字，也会在停止按钮消失、媒体内容稳定且结束操作栏出现后正常完成并提取附件，不会因等待文本而拖到 90 秒超时。
+- **附件抓取保护**：页面内单次附件 `fetch` 默认 10 秒超时，整体附件提取默认 15 秒超时；超时或失败时保留文本回复并通过 `attachmentError` 回报，不阻塞任务完成。
+- **幂等与新任务隔离**：同一 `taskId` 在内容脚本中重复投递会复用缓存结果/执行态；旧任务被中止后其迟到结果不会清空或干扰新任务的 tracker 状态。
+- **最小诊断字段**：HTTP 错误响应可能附带非敏感 `diagnostics`（如 `stage`、`elapsedMs`、`accepted`、`chunksReceived`、`lastChunkAgeMs`、`lastTextLength`、`hasMedia`、`stopVisible`、`actionBarPresent`），不包含提示词、回复正文或 Token。
+
 | 错误码/字段 | 典型含义 | 建议处理 |
 | --- | --- | --- |
 | `EXTENSION_DISCONNECTED` (503) | 扩展 WebSocket 未连接 | 检查扩展弹窗开关/Token 与 daemon 是否运行，等待自动重连 |

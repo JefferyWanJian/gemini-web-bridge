@@ -11,10 +11,16 @@ import { injectTextAndVerify, randomDelayMs, reliableClick } from './human-sim';
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
+  readonly diagnostics?: Record<string, unknown>;
 
-  constructor(code: BridgeErrorCode, message: string) {
+  constructor(
+    code: BridgeErrorCode,
+    message: string,
+    diagnostics?: Record<string, unknown>
+  ) {
     super(message);
     this.code = code;
+    if (diagnostics) this.diagnostics = diagnostics;
   }
 }
 
@@ -25,6 +31,7 @@ export interface SendAndStreamOptions {
   onAttachments?: (attachments: AttachmentPayload[]) => void;
   onAttachmentError?: (message: string) => void;
   attachmentExtraction?: AttachmentExtractionOptions;
+  attachmentTimeoutMs?: number;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -69,6 +76,25 @@ export class GeminiAdapter {
       requireVisible: true
     });
     return hit ? hit.elements : [];
+  }
+
+  private getResponseMediaSignature(messageEl: HTMLElement): string {
+    const parts: string[] = [];
+    const root = resolveAssistantResponseRoot(messageEl);
+    root.querySelectorAll('img[src]').forEach((img) => {
+      parts.push(`img:${img.getAttribute('src') ?? ''}`);
+    });
+    root
+      .querySelectorAll(
+        'generated-image, canvas-panel, canvas-document, canvas-output, generated-canvas, canvas-editor, [data-canvas-content], a[download]'
+      )
+      .forEach((node) => {
+        const tag = node.tagName.toLowerCase();
+        const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const href = node.getAttribute('href') ?? '';
+        parts.push(`${tag}:${href}:${text}`);
+      });
+    return parts.join('|');
   }
 
   private isStopButtonVisible(): boolean {
@@ -166,6 +192,8 @@ export class GeminiAdapter {
     const stableMs = opts.completionStableMs ?? LIMITS.COMPLETION_STABLE_MS;
     const throttleMs = opts.throttleMs ?? LIMITS.OBSERVER_THROTTLE_MS;
     const pageResponseTimeoutMs = opts.pageResponseTimeoutMs ?? LIMITS.PAGE_RESPONSE_TIMEOUT_MS;
+    const attachmentTimeoutMs =
+      opts.attachmentTimeoutMs ?? LIMITS.ATTACHMENT_EXTRACTION_TIMEOUT_MS;
 
     return new Promise<string>((resolve, reject) => {
       let lastText = '';
@@ -174,6 +202,7 @@ export class GeminiAdapter {
       let dirty = true;
       let settled = false;
       let responseStarted = false;
+      let mediaSignature = '';
 
       const cleanup = () => {
         settled = true;
@@ -220,9 +249,19 @@ export class GeminiAdapter {
             const latest = msgs[msgs.length - 1];
             if (latest) {
               const cleaned = extractCleanMarkdown(latest);
-              if (cleaned && cleaned !== lastText) {
+              const nextMediaSignature = this.getResponseMediaSignature(latest);
+              const textChanged = cleaned !== lastText;
+              const mediaChanged = nextMediaSignature !== mediaSignature;
+              if (textChanged) {
                 lastText = cleaned;
+              }
+              if (mediaChanged) {
+                mediaSignature = nextMediaSignature;
+              }
+              if ((textChanged && cleaned.length > 0) || mediaChanged) {
                 lastChangeAt = now;
+              }
+              if (cleaned && textChanged) {
                 opts.onDelta(cleaned);
               }
             }
@@ -241,7 +280,16 @@ export class GeminiAdapter {
           reject(
             new GeminiAdapterError(
               'PAGE_UNRESPONSIVE',
-              `Gemini 页面在发送后 ${Math.round(pageResponseTimeoutMs / 1000)}s 内未响应（页面未响应）`
+              `Gemini 页面在发送后 ${Math.round(pageResponseTimeoutMs / 1000)}s 内未响应（页面未响应）`,
+              {
+                elapsedMs: now - submittedAt,
+                responseStarted,
+                assistantDelta: this.getAssistantMessages().length - baselineMsgCount,
+                lastTextLength: lastText.length,
+                hasMedia: mediaSignature.length > 0,
+                stopVisible,
+                actionBarPresent: this.hasEndActionBar(baselineActionCount)
+              }
             )
           );
           return;
@@ -256,13 +304,15 @@ export class GeminiAdapter {
         }
 
         const stopGoneLongEnough = now - stopAbsentSince >= stableMs;
-        const textStableLongEnough = lastText.length > 0 && now - lastChangeAt >= stableMs;
+        const hasResponseContent = lastText.length > 0 || mediaSignature.length > 0;
+        const contentStableLongEnough = hasResponseContent && now - lastChangeAt >= stableMs;
         const actionBarPresent = this.hasEndActionBar(baselineActionCount);
 
-        if (stopGoneLongEnough && textStableLongEnough && actionBarPresent) {
+        if (stopGoneLongEnough && contentStableLongEnough && actionBarPresent) {
           cleanup();
           const msgs = this.getAssistantMessages();
           const latest = msgs[msgs.length - 1];
+          let attachmentSettled = false;
           const finish = (attachments: AttachmentPayload[]) => {
             try {
               opts.onAttachments?.(attachments);
@@ -271,24 +321,41 @@ export class GeminiAdapter {
             }
             resolve(lastText);
           };
+          const reportAttachmentError = (message: string) => {
+            try {
+              opts.onAttachmentError?.(message);
+            } catch {
+              // ignore callback failures
+            }
+          };
           if (!latest) {
             finish([]);
             return;
           }
           const responseRoot = resolveAssistantResponseRoot(latest);
+          const attachmentTimer = setTimeout(() => {
+            if (attachmentSettled) return;
+            attachmentSettled = true;
+            reportAttachmentError(`附件提取超时（${attachmentTimeoutMs}ms），已保留文本回复`);
+            finish([]);
+          }, attachmentTimeoutMs);
           void extractAttachmentsFromResponse(responseRoot, {
             ...opts.attachmentExtraction,
             responseIndex: msgs.length - 1
           })
-            .then((attachments) => finish(attachments))
+            .then((attachments) => {
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              finish(attachments);
+            })
             .catch((err) => {
-              try {
-                opts.onAttachmentError?.(
-                  `附件提取失败：${err instanceof Error ? err.message : String(err)}`
-                );
-              } catch {
-                // ignore callback failures
-              }
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              reportAttachmentError(
+                `附件提取失败：${err instanceof Error ? err.message : String(err)}`
+              );
               finish([]);
             });
         }
