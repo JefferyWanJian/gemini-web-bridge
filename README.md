@@ -275,6 +275,24 @@ unset TOKEN
 - 扩展保存/展示的 `wsUrl` 会自动清洗：移除 URL 中的 username/password、`token/auth/key/secret/credential/session` 查询参数与 fragment。
 - daemon 启动日志与错误日志只输出 host/port、配置文件路径、附件目录等非敏感信息，不输出 Token。
 
+#### 7.6 回滚步骤与分阶段验收证据
+
+**回滚步骤**
+
+1. 先记录当前提交与上一个可部署提交：`git rev-parse HEAD`、`git log --oneline -3`（本次交付为附件回传基线 `44785af` 之上的可靠性修复提交）。
+2. 回滚代码：在功能分支使用 `git revert <commit>`（或检出上一可部署提交/发布标签）；不要 force-push `main`，只在功能分支需要时使用带 lease 的推送。
+3. 重新构建：`npm run build`；在 `chrome://extensions/` 重新加载扩展；通过 LaunchAgent/MCP 受控重启 daemon。
+4. 验证回滚后 `curl -s http://127.0.0.1:18765/health` 返回 `ok=true`，并确认扩展已连接；不要删除 `~/.gemini-web-bridge/auth.json`、`~/.gemini-web-bridge/config.json` 或 `~/GeminiBridgeFiles` 中已生成的附件。
+5. 若只需回滚扩展：保留当前 daemon，使用旧版构建好的 `dist/` 重新加载扩展即可；回滚前先确认没有进行中的任务。
+
+**分阶段验收预期证据**（供真实环境操作，全程不要输出 Token）
+
+- **阶段 0 — 可复现构建**：`npm test` 14 个测试文件 81/81 通过、`npm run typecheck` 通过、连续两次 `npm run build` 的 `dist/` 文件 SHA-256 一致，`dist/manifest.json` 包含 `tabs/storage/alarms/scripting` 权限。
+- **阶段 1 — daemon 部署与重启**：`GET /health` 返回 `ok=true`、`extensionConnected=true`、`extensionHealthy=true`、`extensionSocketOpen=true`、`extensionStale=false`、`extensionLastError=null`，且 `attachmentsPublicBaseUrl` 为配置的远程/Tailscale 基址；旧 Token 请求返回 401、轮换后的新 Token 请求成功；日志与命令输出不含 Token。
+- **阶段 2 — Chrome 扩展重载**：在 `chrome://extensions/` 重载扩展后，既有 Gemini 标签页 URL 与对话保持不变；对已有对话发起 `new_chat=false` 请求成功；若旧内容脚本已失效，后台自动受控注入 `content-gemini.js` 而不刷新页面；重复同一 `taskId` 不产生第二次生成。
+- **阶段 3 — Mac 真实睡眠唤醒**：睡眠唤醒后约 2 秒内扩展自动重连；`GET /health` 的 `extensionConnected/extensionHealthy` 恢复为 `true`、`extensionStale=false`、`extensionLastPongAgeMs` 处于心跳间隔内；简单 `ask` 成功；若睡眠期间已有请求等待，可能收到 `EXTENSION_STALE`/`EXTENSION_DISCONNECTED`，重连后重试成功。
+- **阶段 4 — Muse 真实生成并下载**：Muse 发起图片生成请求后，HTTP/MCP 响应含附件元信息（`stored:true`、`filename`、`mimeType`、`size`、`path`、`downloadPath`、`downloadUrl`，无内联 base64），文件落在 `~/GeminiBridgeFiles/<YYYY-MM-DD>/`；经配置的 Tailscale 8443 地址带 Bearer 下载返回 200 且内容哈希与落盘文件一致，无 Bearer 返回 401；记录文件名、大小、SHA-256 与 HTTP 状态作为验收证据。
+
 ## 安全说明
 
 - 请勿将 `~/.gemini-web-bridge/auth.json`、`.env` 或包含真实 Token 的握手日志提交到公开仓库或粘贴到外部对话中。
