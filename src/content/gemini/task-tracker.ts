@@ -4,6 +4,7 @@ import type { BridgeErrorCode } from '../../shared/types';
 export type GeminiTaskOutcome =
   | {
       ok: true;
+      conversationId?: string;
       finalText: string;
       attachments: AttachmentPayload[];
       attachmentError?: string;

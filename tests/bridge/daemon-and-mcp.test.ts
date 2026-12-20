@@ -109,7 +109,7 @@ function createInMemoryHttpCall(daemon: { handleHttpRequest: (req: unknown, res:
 }
 
 function createMockExtensionSocket(
-  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; newChat: boolean }) => void
+  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; targetId: string | null; newChat: boolean }) => void
 ) {
   const emitter = new MiniEmitter();
   const ws = Object.assign(emitter, {
@@ -121,11 +121,11 @@ function createMockExtensionSocket(
       emitter.emit('close', 1000, 'closed');
     },
     sendJson(obj: unknown) {
-      const msg = obj as { type?: string; requestId?: string; prompt?: string; newChat?: boolean };
+      const msg = obj as { type?: string; requestId?: string; prompt?: string; targetId?: string | null; newChat?: boolean };
       if (msg.type === 'ASK_GEMINI' && msg.requestId && typeof msg.prompt === 'string') {
         onAsk(
           (replyObj) => emitter.emit('message', JSON.stringify(replyObj)),
-          { requestId: msg.requestId, prompt: msg.prompt, newChat: Boolean(msg.newChat) }
+          { requestId: msg.requestId, prompt: msg.prompt, targetId: msg.targetId ?? null, newChat: Boolean(msg.newChat) }
         );
       }
       return true;
@@ -248,7 +248,7 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
       }, 10);
       setTimeout(() => {
         sendToDaemon({
-          type: 'TASK_DONE',
+          type: 'TASK_DONE', conversationId: '0123456789abcdef',
           requestId: msg.requestId,
           taskId: `t_${msg.requestId}`,
           finalText: `Echo: ${msg.prompt}`,
@@ -257,7 +257,7 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
       }, 25);
     });
     daemon.attachExtensionSocket(mockWs);
-    mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
     // Secret blocking check
     const secretRes = await invoke('/v1/chat/completions', {
@@ -321,7 +321,7 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
 
     const mockWs = createMockExtensionSocket((sendToDaemon, msg) => {
       sendToDaemon({
-        type: 'TASK_DONE',
+        type: 'TASK_DONE', conversationId: '0123456789abcdef',
         requestId: msg.requestId,
         taskId: `t_${msg.requestId}`,
         finalText: `MCP Reply for: ${msg.prompt} (newChat=${msg.newChat})`,
@@ -329,7 +329,7 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
       });
     });
     daemon.attachExtensionSocket(mockWs);
-    mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
     const handleRpc = mcpMod.createMcpHandler(
       { host: '127.0.0.1', port: 18765, token, authFilePath: '/tmp/test-auth.json' },
@@ -366,6 +366,14 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
     });
     expect(askRes.result.isError).toBeUndefined();
     expect(askRes.result.content[0].text).toBe('MCP Reply for: Review this diff (newChat=true)');
+    const pinned = await handleRpc({
+      jsonrpc: '2.0', id: 5, method: 'tools/call',
+      params: { name: 'ask_gemini_web', arguments: {
+        prompt: 'Continue', conversation: '0123456789abcdef', new_chat: true
+      } }
+    });
+    expect(pinned.result.structuredContent.conversationId).toBe('0123456789abcdef');
+    expect(pinned.result.content[0].text).toContain('newChat=false');
 
     mockWs.close();
   });
@@ -405,9 +413,10 @@ it('refreshes auth for status and ask in the same MCP session without replaying 
   let submissions = 0;
   const socket = createMockExtensionSocket((send, msg) => {
     submissions++;
-    send({ type: 'TASK_DONE', requestId: msg.requestId, taskId: 'test', finalText: 'done' });
+    send({ type: 'TASK_DONE', conversationId: '0123456789abcdef', requestId: msg.requestId, taskId: 'test', finalText: 'done' });
   });
   daemon.attachExtensionSocket(socket);
+  socket.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
   let token = 'stale';
   const rpc = mcpMod.createMcpHandler(
     () => ({ host: '127.0.0.1', port: 18765, token }),
@@ -428,4 +437,77 @@ it('refreshes auth for status and ask in the same MCP session without replaying 
   });
   expect(await call('ask_gemini_web')).toBe('done');
   expect(submissions).toBe(1);
+});
+
+it('serializes first creation, pins explicit URLs across JSON/SSE and never falls back', async () => {
+  const id = 'aaaaaaaaaaaaaaaa';
+  const other = 'bbbbbbbbbbbbbbbb';
+  const token = crypto.randomUUID();
+  const daemon = daemonMod.createBridgeDaemon({ ephemeral: true, token, minIntervalMs: 1 });
+  activeDaemons.push(daemon);
+  const seen: Array<string | null> = [];
+  const ws = createMockExtensionSocket((send, { requestId, targetId, newChat }) => {
+    seen.push(targetId);
+    expect(newChat).toBe(targetId === null);
+    setTimeout(() => {
+      if (targetId === 'cccccccccccccccc') {
+        send({ type: 'TASK_ERROR', requestId, code: 'CONVERSATION_NOT_FOUND' });
+      } else {
+        send({ type: 'TASK_DONE', requestId, conversationId: targetId ?? id, finalText: 'ok' });
+      }
+    }, 5);
+  });
+  daemon.attachExtensionSocket(ws);
+  const invoke = createInMemoryHttpCall(daemon);
+  const ask = (extra = {}) => invoke('/v1/chat/completions', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'test' }], ...extra })
+  });
+  expect((await ask()).status).toBe(503);
+  ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
+  const pair = await Promise.all([ask(), ask({ new_chat: false })]);
+  for (const r of pair) expect(await r.json()).toMatchObject({ conversationId: id });
+  expect(await (await ask({ conversation: other, new_chat: true })).json()).toMatchObject({ conversationId: other });
+  expect(await (await ask({ stream: true, conversation: 'https://gemini.google.com/app/' + other })).text())
+    .toContain('"conversationId":"' + other + '"');
+  for (const model of ['氦', 'Neon']) {
+    expect((await ask({ conversation: other, model })).status).toBe(422);
+  }
+  for (const conversation of [null, '', 'foo', id + '/', 'https://gemini.google.com/share/' + id,
+    'https://example.org/app/' + id, 'https://gemini.google.com/app/' + id + '?x',
+    'https://gemini.google.com/u/0/../app/' + id]) {
+    expect((await ask({ conversation })).status).toBe(400);
+  }
+  expect((await ask({ task_name: 'unknown' })).status).toBe(404);
+  expect(await (await ask({ conversation: 'cccccccccccccccc' })).json())
+    .toMatchObject({ error: { code: 'CONVERSATION_NOT_FOUND' } });
+  expect(await (await ask()).json()).toMatchObject({ conversationId: id });
+  expect(seen).toEqual([null, id, other, other, 'cccccccccccccccc', id]);
+});
+
+it('keeps early ID after a failed generation and refuses a different completion ID', async () => {
+  const token = crypto.randomUUID();
+  const daemon = daemonMod.createBridgeDaemon({ ephemeral: true, token, minIntervalMs: 0 });
+  activeDaemons.push(daemon);
+  const id = '0123456789abcdef';
+  const seen: Array<string | null> = [];
+  const ws = createMockExtensionSocket((send, { requestId, targetId }) => {
+    seen.push(targetId);
+    if (!targetId) {
+      send({ type: 'TASK_CONVERSATION', requestId, conversationId: id });
+      send({ type: 'TASK_ERROR', requestId, code: 'TIMEOUT' });
+    } else {
+      send({ type: 'TASK_DONE', requestId, conversationId: 'aaaaaaaaaaaaaaaa', finalText: 'wrong' });
+    }
+  });
+  daemon.attachExtensionSocket(ws);
+  ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
+  const invoke = createInMemoryHttpCall(daemon);
+  const ask = () => invoke('/bridge/ask', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ prompt: 'test' })
+  });
+  expect(await (await ask()).json()).toMatchObject({ code: 'TIMEOUT' });
+  expect(await (await ask()).json()).toMatchObject({ code: 'CONVERSATION_MISMATCH' });
+  expect(seen).toEqual([null, id]);
 });

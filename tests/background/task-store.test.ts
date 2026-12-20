@@ -165,3 +165,20 @@ describe('SessionTaskStore & tab-manager', () => {
     );
   });
 });
+
+it('persists fixed route across model updates and fences off a lost execution acknowledgement', async () => {
+  const storage = createMemoryStorage();
+  const store = new SessionTaskStore(storage);
+  const route = { id: '0123456789abcdef', accountIndex: 2 };
+  const { task } = await store.enqueue({
+    sourceTabId: -1, conversationId: 'local:test', trigger: 'local_bridge',
+    prompt: 'Q', newChat: false, route
+  });
+  await store.bindGeminiTab(task.taskId, 5, 'background');
+  expect(await store.markTaskDispatched(task.taskId)).toBeTruthy();
+  await store.updateModelAndTimeout(task.taskId, 'Thinking');
+  const after = new SessionTaskStore(storage);
+  await after.load();
+  expect(after.getSnapshot().activeTask).toMatchObject({ route, geminiTabId: 5 });
+  expect(await after.markTaskDispatched(task.taskId)).toBeNull();
+});

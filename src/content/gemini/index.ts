@@ -4,7 +4,9 @@ import { GeminiAdapter, GeminiAdapterError } from './adapter';
 import { GeminiTaskOutcome, GeminiTaskTracker } from './task-tracker';
 
 const adapter = new GeminiAdapter(document, () => window.location.href);
-const tracker = new GeminiTaskTracker();
+// Re-injection into the same isolated world must not create another executor.
+const scope = globalThis as typeof globalThis & { geminiFixedTracker?: GeminiTaskTracker };
+const tracker = scope.geminiFixedTracker ??= new GeminiTaskTracker();
 let activeAbort: AbortController | null = null;
 
 function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
@@ -13,6 +15,7 @@ function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
       type: 'GEMINI_DONE',
       payload: {
         taskId,
+        conversationId: outcome.conversationId,
         finalText: outcome.finalText,
         ...(outcome.attachments.length > 0 ? { attachments: outcome.attachments } : {}),
         ...(outcome.attachmentError ? { attachmentError: outcome.attachmentError } : {})
@@ -44,11 +47,16 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     return false;
   }
 
-  if (message.type !== 'EXECUTE_ON_GEMINI') {
+  if (message.type !== 'EXECUTE_ON_GEMINI' && message.type !== 'EXECUTE_FIXED') {
     return false;
   }
 
-  const { taskId, prompt, newChat } = message.payload;
+  const { taskId, prompt, newChat, route } = message.payload;
+  if (message.type === 'EXECUTE_FIXED' && !route) {
+    sendResponse({ ok: false });
+    return false;
+  }
+  let conversationId: string | undefined;
   const decision = tracker.begin(taskId);
   if (decision.action === 'duplicate_active') {
     // The same task is already executing: never abort/restart it.
@@ -97,6 +105,12 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
   void adapter
     .sendAndStream(prompt, {
       newChat,
+      route,
+      onConversation: (id) => {
+        conversationId = id;
+        const cmd: BridgeCommand = { type: 'GEMINI_CONVERSATION', payload: { taskId, conversationId: id } };
+        void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+      },
       signal: controller.signal,
       onModelDetected: (modelLabel) => {
         const cmd: BridgeCommand = {
@@ -127,6 +141,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       }
       const outcome: GeminiTaskOutcome = {
         ok: true,
+        conversationId,
         finalText,
         attachments: latestAttachments,
         ...(latestAttachmentError ? { attachmentError: latestAttachmentError } : {})

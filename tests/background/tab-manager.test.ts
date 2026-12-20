@@ -34,3 +34,16 @@ it('creates a focused popup only when requested and leaves the old chat alone', 
     }));
   }
 });
+
+it('opens only the requested URL if the matching ID is in a different account', async () => {
+  const id = '0123456789abcdef';
+  const create = vi.fn(async () => ({ tabs: [{ id: 7 }] }));
+  const apis = {
+    tabs: {
+      query: async () => [{ id: 3, url: 'https://gemini.google.com/app/' + id }],
+      update: vi.fn(async () => ({}))
+    }, windows: { create }
+  } as unknown as TabManagerApis;
+  await ensureGeminiTab(apis, { route: { id, accountIndex: 2 } });
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://gemini.google.com/u/2/app/' + id }));
+});

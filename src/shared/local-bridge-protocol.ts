@@ -10,6 +10,7 @@ export type DaemonToExtensionMessage =
       type: 'ASK_GEMINI';
       requestId: string;
       prompt: string;
+      targetId: string | null;
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
@@ -26,6 +27,7 @@ export type DaemonToExtensionMessage =
 export type ExtensionToDaemonMessage =
   | {
       type: 'HELLO';
+      fixedConversations: true;
       extensionVersion: string;
     }
   | {
@@ -40,7 +42,13 @@ export type ExtensionToDaemonMessage =
       text: string;
     }
   | {
+      type: 'TASK_CONVERSATION';
+      requestId: string;
+      conversationId: string;
+    }
+  | {
       type: 'TASK_DONE';
+      conversationId?: string;
       requestId: string;
       taskId: string;
       finalText: string;

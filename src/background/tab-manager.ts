@@ -1,3 +1,4 @@
+import { GeminiRoute, pageId } from '../shared/conversation';
 import { GeminiWindowMode, LIMITS } from '../shared/types';
 
 export interface TabManagerApis {
@@ -6,6 +7,7 @@ export interface TabManagerApis {
 }
 
 export interface EnsureGeminiTabOptions {
+  route?: GeminiRoute;
   accountIndex?: number | null;
   newChat?: boolean;
   focusPopup?: boolean;
@@ -66,6 +68,10 @@ export async function ensureGeminiTab(
     if (typeof tab.id !== 'number' || !isGeminiChatUrl(tab.url ?? '', opts.newChat)) {
       return false;
     }
+    if (opts.route) {
+      // Fresh sessions always start in a dedicated document, never a user's draft.
+      return !!opts.route.id && !tab.pendingUrl && pageId(tab.url ?? '', opts.route.accountIndex) === opts.route.id;
+    }
     if (accountIndex === null) {
       return true;
     }
@@ -102,7 +108,8 @@ export async function ensureGeminiTab(
   }
 
   // Priority 3: Create a popup window to stay visible & unthrottled, or fallback to background tab
-  const targetUrl = buildGeminiUrl(accountIndex);
+  const targetUrl = buildGeminiUrl(opts.route?.accountIndex ?? accountIndex) +
+    (opts.route?.id ? '/' + opts.route.id : '');
   if (preferPopup) {
     try {
       const createdWin = await apis.windows.create({

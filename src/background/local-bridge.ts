@@ -20,6 +20,7 @@ export interface LocalBridgeHandlers {
   onAskGemini: (req: {
     requestId: string;
     prompt: string;
+    targetId: string | null;
     newChat: boolean;
     accountIndex?: number | null;
     preferPopup?: boolean;
@@ -216,13 +217,16 @@ export class LocalBridgeClient {
 
       ws.addEventListener('open', () => {
         if (this.socket !== ws) return;
+        // A new daemon connection cannot own tasks accepted on a previous socket.
+        this.taskToRequest.clear();
+        this.requestToTask.clear();
         this.connected = true;
         this.lastError = null;
         this.reconnectAttempt = 0;
         this.lastDaemonSeenAt = Date.now();
         this.lastPingAt = 0;
-        const version = chrome.runtime.getManifest?.().version ?? '1.1.0';
-        this.send({ type: 'HELLO', extensionVersion: version });
+        const version = chrome.runtime.getManifest?.().version ?? '1.2.0';
+        this.send({ type: 'HELLO', fixedConversations: true, extensionVersion: version });
         this.sendStatusReport();
       });
 
@@ -331,14 +335,25 @@ export class LocalBridgeClient {
         return;
 
       case 'ASK_GEMINI': {
+        if (msg.targetId === undefined || msg.newChat !== (msg.targetId === null)) {
+          this.send({ type: 'TASK_ERROR', requestId: msg.requestId, taskId: null,
+            code: 'CONVERSATION_NAVIGATION_FAILED', message: 'Upgrade daemon' });
+          return;
+        }
+        const originSocket = this.socket;
         try {
           const { taskId } = await this.handlers.onAskGemini({
             requestId: msg.requestId,
             prompt: msg.prompt,
+            targetId: msg.targetId,
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
             preferPopup: msg.preferPopup
           });
+          if (!originSocket || originSocket !== this.socket) {
+            await this.handlers.onCancelTask(taskId);
+            return;
+          }
           this.requestToTask.set(msg.requestId, taskId);
           this.taskToRequest.set(taskId, msg.requestId);
           this.send({
@@ -385,17 +400,28 @@ export class LocalBridgeClient {
     this.send({ type: 'TASK_CHUNK', requestId, taskId, text });
   }
 
+  ownsTask(taskId: string): boolean {
+    return this.connected && this.taskToRequest.has(taskId);
+  }
+
+  notifyConversation(taskId: string, conversationId: string): void {
+    const requestId = this.taskToRequest.get(taskId);
+    if (requestId) this.send({ type: 'TASK_CONVERSATION', requestId, conversationId });
+  }
+
   notifyDone(
     taskId: string,
     finalText: string,
     modelLabel: string | null,
     attachments?: AttachmentPayload[],
-    attachmentError?: string
+    attachmentError?: string,
+    conversationId?: string
   ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) return;
     const payload: ExtensionToDaemonMessage = {
       type: 'TASK_DONE',
+      conversationId,
       requestId,
       taskId,
       finalText,

@@ -325,3 +325,68 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     expect(captured[0]?.base64).toBe(Buffer.from(png).toString('base64'));
   });
 });
+
+describe('fixed Gemini page identity', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const id = '0123456789abcdef';
+  const base = 'https://gemini.google.com/app';
+  const options = () => ({
+    newChat: true, route: { id, accountIndex: 0 }, onDelta: vi.fn(),
+    signal: new AbortController().signal, humanDelayRange: [20, 20] as [number, number],
+    throttleMs: 10, completionStableMs: 30, onConversation: vi.fn(), onAttachments: vi.fn()
+  });
+
+  it('submits twice to one document, observes the new ID before completion and avoids new chat', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    let url = base;
+    const adapter = new GeminiAdapter(doc, () => url);
+    const click = vi.fn(() => {
+      url = base + '/' + id;
+      const turn = doc.createElement('user-query');
+      turn.textContent = 'hello';
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'world';
+      const canvas = doc.createElement('canvas-panel');
+      canvas.setAttribute('data-filename', 'result.txt');
+      const text = doc.createElement('textarea');
+      text.textContent = 'attachment';
+      canvas.append(text);
+      response.append(content, canvas, doc.createElement('message-actions'));
+      scroller.append(turn, response);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', click);
+    for (const target of [null, id]) {
+      const opts = options();
+      const result = adapter.sendAndStream('hello', { ...opts, route: { id: target, accountIndex: 0 } });
+      await vi.advanceTimersByTimeAsync(35);
+      expect(opts.onConversation).toHaveBeenCalledWith(id);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await result).toBe('world');
+      expect(opts.onAttachments).toHaveBeenCalledWith([
+        expect.objectContaining({ filename: 'result.txt', kind: 'canvas' })
+      ]);
+    }
+    expect(click).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['redirect', 'missing history', 'wrong account', 'draft'])('does not click on %s', async reason => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    let url = base + '/' + id;
+    if (reason === 'wrong account') url = url.replace('/app', '/u/2/app');
+    if (reason === 'missing history') doc.querySelector('model-response')!.remove();
+    if (reason === 'draft') doc.querySelector('.ql-editor')!.textContent = 'unfinished';
+    const click = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', click);
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('hello', options());
+    const check = expect(result).rejects.toMatchObject({ code: 'CONVERSATION_NOT_FOUND' });
+    if (reason === 'redirect') url = base;
+    await vi.advanceTimersByTimeAsync(11000);
+    await check;
+    expect(click).not.toHaveBeenCalled();
+  });
+});

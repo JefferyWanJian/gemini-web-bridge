@@ -19,6 +19,7 @@ export interface EnqueueInput {
   conversationId: string;
   prompt: string;
   trigger: 'slash' | 'review' | 'auto' | 'local_bridge';
+  route?: import('../shared/conversation').GeminiRoute;
   newChat: boolean;
   nowMs?: number;
 }
@@ -117,6 +118,7 @@ export class SessionTaskStore {
         generationEpoch: this.state.generationEpoch,
         prompt: input.prompt,
         trigger: input.trigger,
+        route: input.route,
         newChat: input.newChat,
         status: 'queued',
         geminiTabId: null,
@@ -179,6 +181,7 @@ export class SessionTaskStore {
       if (!active || active.taskId !== taskId || active.status !== 'running') {
         return null;
       }
+      if (active.route && active.dispatchedAt != null) return null;
       active.dispatchedAt = nowMs;
       await this.persistUnlocked();
       return structuredClone(active);

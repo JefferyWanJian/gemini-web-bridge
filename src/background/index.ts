@@ -11,6 +11,7 @@ import {
 import { ensureGeminiContentReady, isMissingReceiverError } from './content-readiness';
 import { LocalBridgeClient } from './local-bridge';
 import { ensureGeminiTab, isGeminiChatUrl } from './tab-manager';
+import { pageId } from '../shared/conversation';
 import { SessionTaskStore } from './task-store';
 
 const GEMINI_ORIGIN = 'https://gemini.google.com';
@@ -31,6 +32,7 @@ const localBridge = new LocalBridgeClient({
       conversationId: `local:${req.requestId}`,
       prompt: req.prompt,
       trigger: 'local_bridge',
+      route: { id: req.targetId, accountIndex: req.accountIndex ?? 0, preferPopup: req.preferPopup },
       newChat: req.newChat
     });
     if (shouldDispatchImmediately) {
@@ -152,6 +154,7 @@ async function dispatchToGemini(
 ): Promise<void> {
   let boundTabId: number | null = null;
   try {
+    if (task.trigger === 'local_bridge' && !task.route) throw new Error('Legacy local task stopped');
     await chrome.alarms.create(WATCHDOG_ALARM_NAME, {
       periodInMinutes: LIMITS.ALARM_PERIOD_MINUTES
     });
@@ -160,6 +163,7 @@ async function dispatchToGemini(
       { tabs: chrome.tabs, windows: chrome.windows },
       {
         ...opts,
+        ...(task.route ? { route: task.route, preferPopup: task.route.preferPopup } : {}),
         newChat: task.newChat,
         // Occluded popups can stall after the first response chunk on macOS.
         focusPopup: task.trigger === 'local_bridge' && task.newChat
@@ -182,18 +186,32 @@ async function dispatchToGemini(
     }
 
     const command: BridgeCommand = {
-      type: 'EXECUTE_ON_GEMINI',
+      type: task.route ? 'EXECUTE_FIXED' : 'EXECUTE_ON_GEMINI',
       payload: {
         taskId: task.taskId,
+        route: task.route,
         prompt: task.prompt,
         newChat: task.newChat
       }
     };
-    await sendWithRetry(target.tabId, command);
-    await store.markTaskDispatched(task.taskId);
+    if (task.route) {
+      const tab = await chrome.tabs.get(target.tabId);
+      if (tab.pendingUrl || pageId(tab.url ?? '', task.route.accountIndex) !== task.route.id) {
+        throw new Error('Gemini navigation did not reach the requested conversation');
+      }
+      // Mark before IPC. Lost acknowledgement must never replay a submission.
+      if (!await store.markTaskDispatched(task.taskId)) return;
+      if (store.getSnapshot().activeTask?.taskId !== task.taskId) return;
+      if (!localBridge.ownsTask(task.taskId)) throw new Error('Request connection lost');
+      const reply = await chrome.tabs.sendMessage(target.tabId, command);
+      if (!reply?.ok) throw new Error('Fixed conversation receiver unavailable');
+    } else {
+      await sendWithRetry(target.tabId, command);
+      await store.markTaskDispatched(task.taskId);
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const failureCode: BridgeErrorCode =
+    const failureCode: BridgeErrorCode = task.route ? 'CONVERSATION_NAVIGATION_FAILED' :
       err && typeof err === 'object' && (err as { code?: unknown }).code === 'PAGE_UNRESPONSIVE'
         ? 'PAGE_UNRESPONSIVE'
         : 'INTERNAL_ERROR';
@@ -256,6 +274,10 @@ const bootPromise = store
     await localBridge.init();
     let nextToRun = res.nextToRun;
     const active = res.state.activeTask;
+    if (nextToRun) {
+      await dispatchToGemini(nextToRun);
+      return;
+    }
     if (active && active.geminiTabId !== null) {
       const readiness = await ensureGeminiContentReady(active.geminiTabId, getReadinessApis());
       if (readiness.ready && readiness.taskId === active.taskId) {
@@ -410,6 +432,15 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
         return { ok: true, generationEpoch: res.state.generationEpoch };
       }
 
+      case 'GEMINI_CONVERSATION': {
+        const active = store.getSnapshot().activeTask;
+        if (!active?.route || sender.tab?.id !== active.geminiTabId || active.taskId !== message.payload.taskId) {
+          return { ok: false };
+        }
+        localBridge.notifyConversation(active.taskId, message.payload.conversationId);
+        return { ok: true };
+      }
+
       case 'GEMINI_STARTED': {
         const active = store.getSnapshot().activeTask;
         if (!active || sender.tab?.id !== active.geminiTabId) {
@@ -461,7 +492,8 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           message.payload.finalText,
           modelLabel,
           attachments,
-          attachmentError
+          attachmentError,
+          message.payload.conversationId
         );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);

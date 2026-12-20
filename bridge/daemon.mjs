@@ -12,9 +12,10 @@ import {
   detectSensitiveSecret,
   formatOpenAIMessagesToPrompt
 } from './openai-format.mjs';
+import { conversationStore, parseRoute } from './conversations.mjs';
 import { upgradeToWebSocket } from './ws-server.mjs';
 
-const SERVER_VERSION = '1.1.0';
+const SERVER_VERSION = '1.2.0';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -81,6 +82,8 @@ function sendJson(res, statusCode, data) {
 }
 
 export function createBridgeDaemon(options = {}) {
+  const conversations = conversationStore(options);
+  let routingReady = false;
   const authConfig = ensureAuthConfig(options);
   const attachmentStore = new AttachmentStore({
     outputDir: options.outputDir,
@@ -283,6 +286,15 @@ export function createBridgeDaemon(options = {}) {
 
     const next = pendingQueue.shift();
     activeRequest = next;
+    try {
+      if (!routingReady) throw Object.assign(new Error('Upgrade Gemini extension'), {
+        code: 'CONVERSATION_PROTOCOL_REQUIRED', statusCode: 503
+      });
+      next.binding = conversations.resolve(next.route, next.requestId);
+    } catch (error) {
+      finishActiveRequest({ ok: false, error });
+      return;
+    }
     lastDispatchAt = Date.now();
 
     next.acceptTimer = setTimeout(() => {
@@ -319,13 +331,14 @@ export function createBridgeDaemon(options = {}) {
       type: 'ASK_GEMINI',
       requestId: next.requestId,
       prompt: next.prompt,
-      newChat: next.newChat,
-      accountIndex: next.accountIndex ?? null,
+      newChat: !next.binding.id,
+      targetId: next.binding.id,
+      accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true
     });
   }
 
-  function enqueueGeminiRequest({ prompt, newChat = true, timeoutMs = DEFAULT_TIMEOUT_MS, onChunk, accountIndex, preferPopup }) {
+  function enqueueGeminiRequest({ prompt, route, timeoutMs = DEFAULT_TIMEOUT_MS, onChunk, onQueued, preferPopup }) {
     const availability = getExtensionAvailabilityError();
     if (availability) {
       if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
@@ -351,15 +364,15 @@ export function createBridgeDaemon(options = {}) {
       const entry = {
         requestId,
         prompt,
-        newChat: Boolean(newChat),
+        route,
         timeoutMs: clampedTimeout,
-        accountIndex,
         preferPopup,
         onChunk: typeof onChunk === 'function' ? onChunk : null,
         timer: null,
         resolve,
         reject
       };
+      onQueued?.(requestId);
       pendingQueue.push(entry);
       scheduleNextDispatch();
     });
@@ -393,6 +406,7 @@ export function createBridgeDaemon(options = {}) {
 
     switch (msg.type) {
       case 'HELLO':
+        routingReady = msg.fixedConversations === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
         return;
@@ -431,12 +445,17 @@ export function createBridgeDaemon(options = {}) {
         }
         return;
 
+      case 'TASK_CONVERSATION':
       case 'TASK_DONE':
-        if (
-          activeRequest &&
-          activeRequest.requestId === msg.requestId &&
-          !activeRequest.settlingAttachments
-        ) {
+        if (!activeRequest || activeRequest.requestId !== msg.requestId || activeRequest.settlingAttachments) return;
+        try {
+          conversations.observe(activeRequest.binding, msg.conversationId);
+        } catch (error) {
+          finishActiveRequest({ ok: false, error });
+          return;
+        }
+        if (msg.type === 'TASK_CONVERSATION') return;
+        {
           activeRequest.settlingAttachments = true;
           clearTimeout(activeRequest.timer);
           if (activeRequest.acceptTimer) {
@@ -463,6 +482,7 @@ export function createBridgeDaemon(options = {}) {
               const attachmentError = extensionAttachmentError || saveError || undefined;
               finishActiveRequest({
                 ok: true,
+                conversationId: msg.conversationId,
                 finalText,
                 modelLabel,
                 taskId,
@@ -503,6 +523,7 @@ export function createBridgeDaemon(options = {}) {
       extensionHealthy: healthy,
       extensionStale: transportOpen && !healthy,
       extensionVersion,
+      fixedConversations: routingReady && isExtensionHealthy(),
       extensionLastSeenAgeMs:
         extensionLastSeenAt === null ? null : Math.max(0, now - extensionLastSeenAt),
       extensionLastPongAgeMs:
@@ -632,15 +653,15 @@ export function createBridgeDaemon(options = {}) {
         }
         const result = await enqueueGeminiRequest({
           prompt,
-          newChat: body.new_chat !== false,
+          route: parseRoute(body),
           timeoutMs: body.timeout_ms ?? DEFAULT_TIMEOUT_MS,
-          accountIndex: body.account_index ?? null,
           preferPopup: body.prefer_popup ?? true
         });
         const responseBody = {
           ok: true,
           text: result.finalText,
           model: result.modelLabel,
+          conversationId: result.conversationId,
           taskId: result.taskId
         };
         if (Array.isArray(result.attachments) && result.attachments.length > 0) {
@@ -687,6 +708,7 @@ export function createBridgeDaemon(options = {}) {
         const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
         const created = Math.floor(Date.now() / 1000);
         const stream = Boolean(body.stream);
+        const route = parseRoute(body);
         const timeoutMs =
           typeof body.timeout_ms === 'number'
             ? body.timeout_ms
@@ -697,13 +719,12 @@ export function createBridgeDaemon(options = {}) {
         if (!stream) {
           const result = await enqueueGeminiRequest({
             prompt,
-            newChat: body.new_chat !== false,
+            route,
             timeoutMs
           });
-          return sendJson(
-            res,
-            200,
-            buildChatCompletionResponse({
+          return sendJson(res, 200, {
+            conversationId: result.conversationId,
+            ...buildChatCompletionResponse({
               id: completionId,
               model,
               content: result.finalText,
@@ -711,7 +732,7 @@ export function createBridgeDaemon(options = {}) {
               attachments: result.attachments,
               attachmentError: result.attachmentError
             })
-          );
+          });
         }
 
         const streamAvailability = getExtensionAvailabilityError();
@@ -756,7 +777,7 @@ export function createBridgeDaemon(options = {}) {
         let clientClosed = false;
         let boundReqId = null;
 
-        req.on('close', () => {
+        res.on?.('close', () => {
           if (!res.writableEnded) {
             clientClosed = true;
             if (boundReqId) {
@@ -767,8 +788,9 @@ export function createBridgeDaemon(options = {}) {
 
         const promise = enqueueGeminiRequest({
           prompt,
-          newChat: body.new_chat !== false,
+          route,
           timeoutMs,
+          onQueued: (id) => { boundReqId = id; },
           onChunk: (fullChunkText) => {
             if (clientClosed) return;
             const deltaText = computeIncrementalDelta(sentText, fullChunkText);
@@ -785,9 +807,6 @@ export function createBridgeDaemon(options = {}) {
             }
           }
         });
-
-        const lastQueued = pendingQueue[pendingQueue.length - 1];
-        boundReqId = activeRequest?.prompt === prompt ? activeRequest.requestId : lastQueued?.requestId ?? null;
 
         try {
           const result = await promise;
@@ -816,6 +835,7 @@ export function createBridgeDaemon(options = {}) {
             if (result.attachmentError) {
               finalChunk.attachmentError = result.attachmentError;
             }
+            finalChunk.conversationId = result.conversationId;
             writeSse(finalChunk);
             writeSse('[DONE]');
             res.end();
@@ -856,6 +876,7 @@ export function createBridgeDaemon(options = {}) {
       });
       extensionWs.close(1000, 'replaced by newer extension connection');
     }
+    routingReady = false;
     extensionWs = ws;
     extensionStale = false;
     extensionLastError = null;

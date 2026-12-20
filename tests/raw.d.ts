@@ -104,12 +104,14 @@ declare module 'node:child_process' {
     once(event: string, listener: (...args: unknown[]) => void): SpawnedProcess;
     on(event: string, listener: (...args: unknown[]) => void): SpawnedProcess;
   }
+  export function execFileSync(command: string, args: string[], options: { encoding: 'utf8' }): string;
   export function spawn(command: string, args?: string[], options?: unknown): SpawnedProcess;
 }
 
 declare const process: {
   env: Record<string, string | undefined>;
   cwd(): string;
+  execPath: string;
   argv: string[];
   pid: number;
   exit(code?: number): never;

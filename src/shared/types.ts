@@ -22,6 +22,8 @@ export const LIMITS = {
 } as const;
 
 export type BridgeErrorCode =
+  | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_NAVIGATION_FAILED'
   | 'AUTH_REQUIRED'
   | 'GEMINI_BLOCKED'
   | 'GEMINI_RATE_LIMITED'
@@ -69,6 +71,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
 };
 
 export interface SessionTask {
+  route?: import('./conversation').GeminiRoute;
   taskId: string;
   sourceTabId: number;
   conversationId: string;
@@ -163,6 +166,7 @@ export type BridgeCommand =
       type: 'GEMINI_DONE';
       payload: {
         taskId: string;
+        conversationId?: string;
         finalText: string;
         attachments?: AttachmentPayload[];
         attachmentError?: string;
@@ -173,9 +177,14 @@ export type BridgeCommand =
       payload: { taskId: string; code: BridgeErrorCode; message: string };
     }
   | {
-      type: 'EXECUTE_ON_GEMINI';
+      type: 'GEMINI_CONVERSATION';
+      payload: { taskId: string; conversationId: string };
+    }
+  | {
+      type: 'EXECUTE_ON_GEMINI' | 'EXECUTE_FIXED';
       payload: {
         taskId: string;
+        route?: import('./conversation').GeminiRoute;
         prompt: string;
         newChat: boolean;
       };

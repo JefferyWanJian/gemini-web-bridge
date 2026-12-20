@@ -7,7 +7,8 @@ import {
   resolveAssistantResponseRoot
 } from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
-import { injectTextAndVerify, randomDelayMs, reliableClick } from './human-sim';
+import { GeminiRoute, pageId } from '../../shared/conversation';
+import { isButtonEnabled, readInputText, injectTextAndVerify, randomDelayMs, reliableClick } from './human-sim';
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
@@ -20,6 +21,8 @@ export class GeminiAdapterError extends Error {
 
 export interface SendAndStreamOptions {
   newChat: boolean;
+  route?: GeminiRoute;
+  onConversation?: (id: string) => void;
   onModelDetected?: (modelLabel: string) => void;
   onDelta: (cleanMarkdown: string) => void;
   onAttachments?: (attachments: AttachmentPayload[]) => void;
@@ -103,6 +106,27 @@ export class GeminiAdapter {
   }
 
   async sendAndStream(prompt: string, opts: SendAndStreamOptions): Promise<string> {
+    const route = opts.route;
+    const notFound = () => new GeminiAdapterError('CONVERSATION_NOT_FOUND', '目标对话或输入框未就绪');
+    const readyInput = () => {
+      if (!route || pageId(this.getUrl(), route.accountIndex) !== route.id) throw notFound();
+      const input = queryStrict(this.doc, GEMINI_SELECTORS.input, {
+        requireVisible: true, requireUnique: true
+      })?.element;
+      if (!input || input.matches(':disabled,[readonly],[aria-disabled=true],[contenteditable=false]') ||
+          this.isStopButtonVisible() || detectAuthAndErrorState(this.doc, this.getUrl()) !== 'READY' ||
+          (!route.id && this.doc.querySelector('user-query')) ||
+          queryStrict(this.doc, GEMINI_SELECTORS.errorBanner, { requireVisible: true }) ||
+          (this.getAssistantMessages().length > 0) !== !!route.id) return null;
+      return input;
+    };
+    if (route) {
+      const deadline = Date.now() + 10000;
+      while (!readyInput()) {
+        if (Date.now() >= deadline) throw notFound();
+        await sleep(150, opts.signal);
+      }
+    }
     const authState = detectAuthAndErrorState(this.doc, this.getUrl());
     if (authState === 'UNAUTHENTICATED') {
       throw new GeminiAdapterError('AUTH_REQUIRED', 'Gemini 未登录，请先在 Gemini 标签页完成登录');
@@ -114,7 +138,7 @@ export class GeminiAdapter {
       throw new GeminiAdapterError('SELECTOR_FAILED', `Gemini 页面尚未就绪 (${authState})`);
     }
 
-    if (opts.newChat) {
+    if (!route && opts.newChat) {
       const prevMessages = this.getAssistantMessages();
       const newChatBtn = queryStrict(this.doc, GEMINI_SELECTORS.newChatButton, {
         requireVisible: true
@@ -145,6 +169,7 @@ export class GeminiAdapter {
     });
     const baselineActionCount = baselineActionHit ? baselineActionHit.elements.length : 0;
 
+    if (route && (readyInput() !== inputHit.element || readInputText(inputHit.element))) throw notFound();
     const injected = injectTextAndVerify(inputHit.element, getSendBtn, prompt);
     if (!injected.ok) {
       throw new GeminiAdapterError('INJECT_VERIFY_FAILED', injected.reason ?? 'Gemini 输入框状态未同步');
@@ -160,7 +185,30 @@ export class GeminiAdapter {
     if (!sendBtn) {
       throw new GeminiAdapterError('SELECTOR_FAILED', '发送按钮不可用');
     }
+    const normalize = (s: string) => s.replace(/\s+/g, '');
+    if (route && (readyInput() !== inputHit.element || !isButtonEnabled(sendBtn) ||
+        normalize(readInputText(inputHit.element)) !== normalize(prompt) || opts.signal.aborted)) throw notFound();
     reliableClick(sendBtn);
+    let candidate: string | undefined;
+    let actual: string | undefined;
+    const checkPage = () => {
+      if (!route) return true;
+      const id = pageId(this.getUrl(), route.accountIndex);
+      if (id === undefined || ((candidate || route.id) && id !== (candidate || route.id))) return false;
+      if (id && !actual) {
+        candidate = id;
+        if (!route.id) {
+          // Only bind a fresh URL when the submitted turn is visible in this document.
+          const turns = this.doc.querySelectorAll('user-query');
+          if (!turns.length && Date.now() - submittedAt < 5000) return true;
+          const query = turns[0]?.querySelector('.query-text') ?? turns[0];
+          if (turns.length !== 1 || normalize(query?.textContent ?? '') !== normalize(prompt)) return false;
+        }
+        actual = id;
+        opts.onConversation?.(id);
+      }
+      return true;
+    };
     const submittedAt = Date.now();
 
     const stableMs = opts.completionStableMs ?? LIMITS.COMPLETION_STABLE_MS;
@@ -206,6 +254,11 @@ export class GeminiAdapter {
         if (settled) return;
         const now = Date.now();
 
+        if (!checkPage()) {
+          cleanup();
+          reject(notFound());
+          return;
+        }
         const errorText = detectErrorBannerText(this.doc);
         if (errorText) {
           cleanup();
@@ -213,6 +266,12 @@ export class GeminiAdapter {
           return;
         }
 
+        if (route && !actual && now - submittedAt < pageResponseTimeoutMs) return;
+        if (route && !actual) {
+          cleanup();
+          reject(notFound());
+          return;
+        }
         if (dirty) {
           dirty = false;
           const msgs = this.getAssistantMessages();
@@ -269,7 +328,8 @@ export class GeminiAdapter {
             } catch {
               // Listener errors must not lose the text response.
             }
-            resolve(lastText);
+            if (route && (!checkPage() || !actual)) reject(notFound());
+            else resolve(lastText);
           };
           if (!latest) {
             finish([]);

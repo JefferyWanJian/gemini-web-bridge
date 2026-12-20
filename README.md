@@ -2,6 +2,45 @@
 
 个人学习与实验性开源项目：通过 Chrome Manifest V3 扩展与零第三方依赖的本机守护进程，将浏览器中已登录的 Gemini 网页版桥接给本地 CLI Agent（MCP）以及兼容 OpenAI 协议的本地客户端，同时支持在 ChatGPT 网页端快速调用 Gemini 网页端。
 
+## 1.2.0 固定对话与迁移
+
+升级时先排空队列，再一起更新 daemon、扩展和 MCP，重启常驻客户端并刷新工具参数缓存。旧扩展未声明固定对话能力时，新 daemon 返回 `CONVERSATION_PROTOCOL_REQUIRED`。请勿将新客户端接到旧守护进程，旧版本可能忽略新字段。原有认证、附件和 `config.json` 保持不变。ChatGPT 页面侧的快捷操作仍使用原设置。
+
+HTTP 请求体顶层与 MCP 工具参数按以下顺序选择对话。
+
+1. `conversation` 优先。接受 16 位小写十六进制 ID，或 `https://gemini.google.com/app/<ID>`、`https://gemini.google.com/u/2/app/<ID>` 形式的完整 URL。可带末尾斜杠。禁止分享页、参数、片段、其他域名和空值。无账号前缀默认账号 0，可通过 HTTP 的 `account_index` 指定账号，若与 URL 明示账号冲突则拒绝。
+2. `task_name` 精确匹配映射。找不到时返回 `CONVERSATION_UNMAPPED`，不会改投通用对话。保留名 `Muse 通用` 指向自动记忆的默认对话。以上两种指定均优先于 `new_chat`。
+3. 两者都省略时，默认或 `new_chat: false` 复用 Muse 通用。仅显式 `new_chat: true` 单次隔离新建，不改变默认绑定。旧客户端若自动填 true，请删除此默认值，或明确传入任务名。多个客户端共享通用上下文，注意隔离不同项目。通用是本地别名，网页标题由 Gemini 决定。
+
+在桥接配置目录（优先使用 `GEMINI_BRIDGE_CONFIG_DIR`，其次 `GEMINI_BRIDGE_HOME`，默认用户主目录的 `.gemini-web-bridge`）新建 `conversations.json`。以下占位符必须替换为相应已登录账号中打开且有历史回复的真实对话 ID 或完整 URL。未提供的条目请省略。修改后下一次派发即读取。
+
+```json
+{
+  "Muse-X选题参谋": "<X 对话 ID>",
+  "Muse-AI工具雷达": "<工具雷达对话 ID>",
+  "Muse-深度研究": "<研究对话 ID>"
+}
+```
+
+使用已有鉴权的客户端分别调用，例如：
+
+```python
+# client 为已配置桥接 base URL 的 OpenAI Python 客户端
+for name in ["Muse-X选题参谋", "Muse-AI工具雷达", "Muse-深度研究"]:
+    r = client.chat.completions.create(
+        model="gemini-web", messages=[{"role": "user", "content": "仅回复测试成功"}],
+        extra_body={"task_name": name})
+    print(name, r.model_extra["conversationId"])
+```
+
+原生 `POST /bridge/ask` 可先发送 `{"prompt":"请记住标记 A7"}`，再将返回的 `conversationId` 作为 `{"prompt":"刚才的标记是什么？","conversation":"<返回的 ID>"}` 的目标。MCP 示例为 `ask_gemini_web(prompt="请总结上轮", task_name="Muse-深度研究")`，查看 `structuredContent.conversationId` 或第二个文本块。OpenAI 非流式响应顶层提供同名字段。流式调用设置 `stream: true`，检查 `[DONE]` 前的 stop 块顶层字段和附件。流开始后失败检查 SSE 的 `error.code`。
+
+Muse 是否支持逐任务扩展请求体尚未实测。用测试任务核对实际发出的 `POST /v1/chat/completions` JSON 顶层字段及响应，连续两次对照 Gemini 地址栏、用户消息数与附件下载，确认没有额外新会话。若 Muse 丢弃自定义字段，需在调用端适配层注入 `task_name` 或 `conversation`。在提示词或模型名中写任务名不会路由。现有扩展只读取页面模型，氦、Helium、Neon 的模型切换请求在派发前返回 `MODEL_SWITCH_UNSUPPORTED`，不会新建对话。
+
+首次通用请求在串行派发时独占创建 `muse-default.json`。页面出现实际 ID 和对应用户消息后即原子替换为 `{"id":"<真实 ID>","accountIndex":0}`，无需等待附件。崩溃或超时导致创建结果未知时，保留 pending 并返回 `CONVERSATION_PENDING`。暂停派发并确认无在途任务，在网页核对账号、首条消息和真实 URL 后手动写入上述绑定。仅在确认完全未创建时才移走 pending 文件重试。配置损坏时先备份修复，勿直接删除绑定。
+
+`INVALID_CONVERSATION` 表示目标格式非法。`CONVERSATION_NOT_FOUND`、`CONVERSATION_NAVIGATION_FAILED` 或 `TAB_NAVIGATED` 表示无法确认页面、历史、输入框或导航状态。已有草稿会阻止发送。`CONVERSATION_MISMATCH` 表示返回 ID 异常。先检查登录账号和对话访问权限。扩展不会自动重投执行命令。客户端应关闭自动重试，失败后先核对网页是否已提交，独立 HTTP 请求不做内容去重。
+
 ## 架构说明
 
 项目由三层松耦合组件组成，全部运行在用户本机，不依赖任何远端中转服务器：
@@ -27,7 +66,7 @@
 
 ## 核心功能清单
 
-- **本地 MCP Server（`stdio`）**：提供 `ask_gemini_web` 与 `gemini_bridge_status` 工具，启动时如本机守护进程未运行可自动拉起；默认每次开启新对话（`new_chat: true`）以隔离多工作区上下文。
+- **本地 MCP Server（`stdio`）**：提供 `ask_gemini_web` 与 `gemini_bridge_status` 工具，启动时如本机守护进程未运行可自动拉起；默认复用 Muse 通用。
 - **本地 OpenAI 兼容端点**：同一守护进程暴露 `/v1/models`、`/v1/chat/completions`（支持非流式与 `stream: true` 增量 SSE）及 `/health`。
 - **附件回传层**：自动提取 Gemini 助手回复区生成的图片、PDF/Office/zip/代码/文本文件与 Canvas 文本，落盘到 `~/GeminiBridgeFiles/<YYYY-MM-DD>/` 并通过 Bearer 鉴权下载接口回传给远程调用方。
 - **心跳/过期连接与受控恢复**：daemon 以心跳判断扩展连接健康度并拒绝向过期连接派发任务；扩展重载后对旧 Gemini 标签页做内容脚本就绪探测与受控注入恢复（保留已有对话）；相同 taskId 幂等执行避免重复生成；区分扩展未接单、页面未响应、Gemini 超时与附件回传失败诊断。
@@ -108,7 +147,7 @@ npm run bridge:token
 
 可用 MCP 工具：
 - `gemini_bridge_status()`：检查守护进程状态、扩展连接状态与鉴权就绪状态。
-- `ask_gemini_web(prompt, new_chat?, timeout_ms?, allow_secrets?)`：发送提示词并返回 Gemini 网页端回复；若回复区产生附件，会在文本回复后追加附件元信息 JSON（及 `structuredContent.attachments`），不含内联 base64。
+- `ask_gemini_web(prompt, conversation?, task_name?, model?, new_chat?, timeout_ms?, allow_secrets?)`：发送提示词并返回 Gemini 网页端回复；若回复区产生附件，会在文本回复后追加附件元信息 JSON（及 `structuredContent.attachments`），不含内联 base64。
 
 ### 4. 启动与调用 OpenAI 兼容端点
 
@@ -240,12 +279,12 @@ unset TOKEN
 - 派发任务前后台会先向目标标签页发送 `GET_GEMINI_TASK` 做就绪探测：
   - **就绪**：直接使用该标签页，不刷新、不跳转，已有 Gemini 对话保持不变。
   - **缺少接收端**（Chrome 报 `Receiving end does not exist`，常见于扩展重载后的旧标签页）：通过 `chrome.scripting.executeScript` 将当前 `content-gemini.js` 注入现有文档，随后重试探测；不整页刷新，以保护已有对话。
-  - **页面超时/仍无响应**：返回 `PAGE_UNRESPONSIVE` 并附带原因（`unresponsive` / `injection_failed`），不会自动导航或改写已有对话。
+  - **页面超时/仍无响应**：固定路由派发时返回 `CONVERSATION_NAVIGATION_FAILED`，其他入口返回 `PAGE_UNRESPONSIVE` 并附带原因（`unresponsive` / `injection_failed`），不会自动导航或改写已有对话。
 - **避免重复生成**：
-  - 任务成功下发到内容脚本后会记录 `dispatchedAt` 标记。
+  - 固定路由在发送执行命令前记录 `dispatchedAt` 标记。
   - 若扩展重载/页面失联导致旧内容脚本状态丢失，后台会中止该任务并报 `PAGE_UNRESPONSIVE`，不会自动重发提示词。
   - 内容脚本对相同 `taskId` 做幂等保护：执行中重复投递不会重启任务，已完成任务的重复投递会回放缓存结果而不是再次生成。
-- 重载验收：保留一个已有 Gemini 对话标签页 → 重新加载扩展 → 发起 `new_chat=false` 请求，确认页面未刷新、对话未丢失且回复与附件正常；同一任务重发不会产生第二次生成。
+- 重载验收：保留一个已有 Gemini 对话标签页 → 重新加载扩展 → 显式传入该页 `conversation` 发起请求，确认页面未刷新、对话未丢失且回复与附件正常；同一任务重发不会产生第二次生成。
 
 #### 7.3 睡眠唤醒与心跳验收
 
@@ -283,13 +322,13 @@ unset TOKEN
 2. 回滚代码：在功能分支使用 `git revert <commit>`（或检出上一可部署提交/发布标签）；不要 force-push `main`，只在功能分支需要时使用带 lease 的推送。
 3. 重新构建：`npm run build`；在 `chrome://extensions/` 重新加载扩展；通过 LaunchAgent/MCP 受控重启 daemon。
 4. 验证回滚后 `curl -s http://127.0.0.1:18765/health` 返回 `ok=true`，并确认扩展已连接；不要删除 `~/.gemini-web-bridge/auth.json`、`~/.gemini-web-bridge/config.json` 或 `~/GeminiBridgeFiles` 中已生成的附件。
-5. 若只需回滚扩展：保留当前 daemon，使用旧版构建好的 `dist/` 重新加载扩展即可；回滚前先确认没有进行中的任务。
+5. 跨 1.2.0 回滚时请同时恢复配套的扩展、daemon 和 MCP，保留映射文件。旧版本不支持固定路由。
 
 **分阶段验收预期证据**（供真实环境操作，全程不要输出 Token）
 
-- **阶段 0 — 可复现构建**：`npm test` 14 个测试文件 81/81 通过、`npm run typecheck` 通过、连续两次 `npm run build` 的 `dist/` 文件 SHA-256 一致，`dist/manifest.json` 包含 `tabs/storage/alarms/scripting` 权限。
+- **阶段 0 — 可复现构建**：`npm test` 15 个测试文件 91/91 通过、`npm run typecheck` 通过、连续两次 `npm run build` 的 `dist/` 文件 SHA-256 一致，`dist/manifest.json` 包含 `tabs/storage/alarms/scripting` 权限。
 - **阶段 1 — daemon 部署与重启**：`GET /health` 返回 `ok=true`、`extensionConnected=true`、`extensionHealthy=true`、`extensionSocketOpen=true`、`extensionStale=false`、`extensionLastError=null`，且 `attachmentsPublicBaseUrl` 为配置的远程/Tailscale 基址；旧 Token 请求返回 401、轮换后的新 Token 请求成功；日志与命令输出不含 Token。
-- **阶段 2 — Chrome 扩展重载**：在 `chrome://extensions/` 重载扩展后，既有 Gemini 标签页 URL 与对话保持不变；对已有对话发起 `new_chat=false` 请求成功；若旧内容脚本已失效，后台自动受控注入 `content-gemini.js` 而不刷新页面；重复同一 `taskId` 不产生第二次生成。
+- **阶段 2 — Chrome 扩展重载**：在 `chrome://extensions/` 重载扩展后，既有 Gemini 标签页 URL 与对话保持不变；对已有对话显式传入该页 `conversation` 发起请求成功；若旧内容脚本已失效，后台自动受控注入 `content-gemini.js` 而不刷新页面；重复同一 `taskId` 不产生第二次生成。
 - **阶段 3 — Mac 真实睡眠唤醒**：睡眠唤醒后约 2 秒内扩展自动重连；`GET /health` 的 `extensionConnected/extensionHealthy` 恢复为 `true`、`extensionStale=false`、`extensionLastPongAgeMs` 处于心跳间隔内；简单 `ask` 成功；若睡眠期间已有请求等待，可能收到 `EXTENSION_STALE`/`EXTENSION_DISCONNECTED`，重连后重试成功。
 - **阶段 4 — Muse 真实生成并下载**：Muse 发起图片生成请求后，HTTP/MCP 响应含附件元信息（`stored:true`、`filename`、`mimeType`、`size`、`path`、`downloadPath`、`downloadUrl`，无内联 base64），文件落在 `~/GeminiBridgeFiles/<YYYY-MM-DD>/`；经配置的 Tailscale 8443 地址带 Bearer 下载返回 200 且内容哈希与落盘文件一致，无 Bearer 返回 401；记录文件名、大小、SHA-256 与 HTTP 状态作为验收证据。
 

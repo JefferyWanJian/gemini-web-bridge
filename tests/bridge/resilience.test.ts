@@ -159,7 +159,7 @@ describe('WebSocket heartbeat, stale health, URL hygiene and diagnostics', () =>
     const invoke = createInMemoryHttpCall(daemon);
     const { ws } = createMockSocket();
     daemon.attachExtensionSocket(ws);
-    ws.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
     const health = await invoke('/health');
     const text = await health.text();
@@ -195,7 +195,7 @@ describe('WebSocket heartbeat, stale health, URL hygiene and diagnostics', () =>
     const invoke = createInMemoryHttpCall(daemon);
     const { ws } = createMockSocket();
     daemon.attachExtensionSocket(ws);
-    ws.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
     await sleep(60);
     const health = await invoke('/health');
@@ -235,6 +235,7 @@ describe('WebSocket heartbeat, stale health, URL hygiene and diagnostics', () =>
     const invokeHealthy = createInMemoryHttpCall(daemonHealthy);
     const { ws: pongWs } = createMockSocket({ autoPong: true });
     daemonHealthy.attachExtensionSocket(pongWs);
+    pongWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     await sleep(70);
     const healthyJson = (await (await invokeHealthy('/health')).json()) as {
       extensionConnected: boolean;
@@ -259,6 +260,7 @@ describe('WebSocket heartbeat, stale health, URL hygiene and diagnostics', () =>
     const invokeStale = createInMemoryHttpCall(daemonStale);
     const { ws: silentWs } = createMockSocket();
     daemonStale.attachExtensionSocket(silentWs);
+    silentWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     await sleep(80);
     const staleJson = (await (await invokeStale('/health')).json()) as {
       extensionConnected: boolean;
@@ -284,6 +286,7 @@ describe('WebSocket heartbeat, stale health, URL hygiene and diagnostics', () =>
     const invoke = createInMemoryHttpCall(daemon);
     const { ws } = createMockSocket({ onAsk: () => undefined });
     daemon.attachExtensionSocket(ws);
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     const startedAt = Date.now();
     const res = await invoke('/bridge/ask', {
       method: 'POST',
@@ -312,6 +315,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
     const invokeNoAck = createInMemoryHttpCall(daemonNoAck);
     const { ws: wsNoAck, sentToExtension } = createMockSocket({ onAsk: () => undefined });
     daemonNoAck.attachExtensionSocket(wsNoAck);
+    wsNoAck.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     const noAck = await invokeNoAck('/bridge/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-noack' },
@@ -339,6 +343,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       }
     });
     daemonTimeout.attachExtensionSocket(wsTimeout);
+    wsTimeout.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     const timedOut = await invokeTimeout('/bridge/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-timeout' },
@@ -371,6 +376,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       }
     });
     daemon.attachExtensionSocket(ws);
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
 
     const pageRes = await invoke('/bridge/ask', {
       method: 'POST',
@@ -405,7 +411,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
     const { ws } = createMockSocket({
       onAsk: (send, msg) => {
         send({
-          type: 'TASK_DONE',
+          type: 'TASK_DONE', conversationId: '0123456789abcdef',
           requestId: msg.requestId,
           taskId: 't_attach',
           finalText: 'text still returned',
@@ -415,6 +421,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
       }
     });
     daemon.attachExtensionSocket(ws);
+    ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
 
     const res = await invoke('/bridge/ask', {
       method: 'POST',
@@ -434,7 +441,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
     const { ws: ws2 } = createMockSocket({
       onAsk: (send, msg) => {
         send({
-          type: 'TASK_DONE',
+          type: 'TASK_DONE', conversationId: '0123456789abcdef',
           requestId: msg.requestId,
           taskId: 't_attach2',
           finalText: 'text survives save failure',
@@ -447,6 +454,7 @@ describe('Distinct diagnostics: not accepted, page unresponsive, Gemini timeout,
     });
     ws.close();
     daemon.attachExtensionSocket(ws2);
+    ws2.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true }));
     const v1 = await invoke('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-attach' },

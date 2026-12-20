@@ -380,7 +380,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
     let nextAttachments: unknown[] = [];
     const mockWs = createMockExtensionSocket((sendToDaemon, msg) => {
       sendToDaemon({
-        type: 'TASK_DONE',
+        type: 'TASK_DONE', conversationId: '0123456789abcdef',
         requestId: msg.requestId,
         taskId: `t_${msg.requestId}`,
         finalText: 'Reply text from Gemini',
@@ -389,7 +389,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
       });
     });
     daemon.attachExtensionSocket(mockWs);
-    mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
     return {
       daemon,
       invoke,
@@ -598,6 +598,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
       stored: true
     });
     expect(attachmentPayload.attachments[0]).not.toHaveProperty('base64');
+    expect(askRes.result.structuredContent.conversationId).toBe('0123456789abcdef');
     expect(askRes.result.structuredContent.attachments).toHaveLength(1);
   });
 
@@ -614,6 +615,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
     });
     const askJson = (await ask.json()) as Record<string, unknown>;
     expect(askJson).toEqual({
+      conversationId: '0123456789abcdef',
       ok: true,
       text: 'Reply text from Gemini',
       model: 'Gemini 2.5 Pro',
@@ -653,9 +655,9 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
       method: 'tools/call',
       params: { name: 'ask_gemini_web', arguments: { prompt: 'No attachments please' } }
     });
-    expect(askRes.result.content).toHaveLength(1);
+    expect(askRes.result.content).toHaveLength(2);
     expect(askRes.result.content[0].text).toBe('Reply text from Gemini');
-    expect(askRes.result.structuredContent).toBeUndefined();
+    expect(askRes.result.structuredContent).toMatchObject({ conversationId: '0123456789abcdef' });
   });
 
   it('uses persisted non-sensitive config publicBaseUrl when no env or option is provided', async () => {
@@ -684,7 +686,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
       const invoke = createInMemoryHttpCall(daemon);
       mockWs = createMockExtensionSocket((sendToDaemon, msg) => {
         sendToDaemon({
-          type: 'TASK_DONE',
+          type: 'TASK_DONE', conversationId: '0123456789abcdef',
           requestId: msg.requestId,
           taskId: 't_config',
           finalText: 'Configured reply',
@@ -701,7 +703,7 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
         });
       });
       daemon.attachExtensionSocket(mockWs);
-      mockWs.emit('message', JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+      mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
       const health = await invoke('/health');
       const healthJson = (await health.json()) as { attachmentsPublicBaseUrl: string };

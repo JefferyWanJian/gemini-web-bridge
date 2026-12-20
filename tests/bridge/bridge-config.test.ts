@@ -179,7 +179,7 @@ describe('persistent non-sensitive bridge config', () => {
         if (msg.type === 'ASK_GEMINI' && msg.requestId) {
           ws!.send(
             JSON.stringify({
-              type: 'TASK_DONE',
+              type: 'TASK_DONE', conversationId: '0123456789abcdef',
               requestId: msg.requestId,
               taskId: 't_auto',
               finalText: 'Auto-started reply',
@@ -198,7 +198,7 @@ describe('persistent non-sensitive bridge config', () => {
           );
         }
       });
-      ws.send(JSON.stringify({ type: 'HELLO', extensionVersion: '1.1.0-test' }));
+      ws.send(JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.0-test' }));
 
       for (let i = 0; i < 30; i++) {
         const health = (await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json())) as {
