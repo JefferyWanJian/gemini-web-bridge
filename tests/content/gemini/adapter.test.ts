@@ -515,6 +515,125 @@ describe('fixed Gemini page identity', () => {
     await check;
     expect(click).not.toHaveBeenCalled();
   });
+
+  it('binds a new conversation when user-query includes screen-reader prefix and .query-text-line', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    let url = base;
+    const prompt = '第一行问题\n第二行问题';
+    const adapter = new GeminiAdapter(doc, () => url);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      url = base + '/' + id;
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const srLabel = doc.createElement('h5');
+      srLabel.className = 'cdk-visually-hidden screen-reader-user-query-label';
+      srLabel.textContent = `你说 ${prompt}`;
+      const line1 = doc.createElement('p');
+      line1.setAttribute('dir', 'auto');
+      line1.className = 'query-text-line ng-star-inserted';
+      line1.setAttribute('aria-hidden', 'true');
+      const span1 = doc.createElement('span');
+      span1.textContent = '第一行问题';
+      line1.append(span1);
+      const line2 = doc.createElement('p');
+      line2.setAttribute('dir', 'auto');
+      line2.className = 'query-text-line ng-star-inserted';
+      line2.setAttribute('aria-hidden', 'true');
+      const span2 = doc.createElement('span');
+      span2.textContent = '第二行问题';
+      line2.append(span2);
+      queryText.append(srLabel, line1, line2);
+      turn.append(queryText);
+
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = '已收到真实 DOM 问题';
+      response.append(content, doc.createElement('message-actions'));
+      scroller.append(turn, response);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    const opts = options();
+    const result = adapter.sendAndStream(prompt, { ...opts, route: { id: null, accountIndex: 0 } });
+    await vi.advanceTimersByTimeAsync(35);
+    expect(opts.onConversation).toHaveBeenCalledWith(id);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await result).toBe('已收到真实 DOM 问题');
+  });
+
+  it('strips visually-hidden screen-reader labels when .query-text-line is absent', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    let url = base;
+    const prompt = '无行包装的测试问题';
+    const adapter = new GeminiAdapter(doc, () => url);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      url = base + '/' + id;
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const srLabel = doc.createElement('h5');
+      srLabel.className = 'cdk-visually-hidden screen-reader-user-query-label';
+      srLabel.textContent = `你说 ${prompt}`;
+      const visible = doc.createElement('span');
+      visible.textContent = prompt;
+      queryText.append(srLabel, visible);
+      turn.append(queryText);
+
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'fallback ok';
+      response.append(content, doc.createElement('message-actions'));
+      scroller.append(turn, response);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    const opts = options();
+    const result = adapter.sendAndStream(prompt, { ...opts, route: { id: null, accountIndex: 0 } });
+    await vi.advanceTimersByTimeAsync(35);
+    expect(opts.onConversation).toHaveBeenCalledWith(id);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await result).toBe('fallback ok');
+  });
+
+  it('rejects a new conversation when extracted .query-text-line does not match the prompt', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    let url = base;
+    const adapter = new GeminiAdapter(doc, () => url);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      url = base + '/' + id;
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const srLabel = doc.createElement('h5');
+      srLabel.className = 'cdk-visually-hidden screen-reader-user-query-label';
+      srLabel.textContent = '你说 别人的问题';
+      const line = doc.createElement('p');
+      line.setAttribute('dir', 'auto');
+      line.className = 'query-text-line ng-star-inserted';
+      line.setAttribute('aria-hidden', 'true');
+      const span = doc.createElement('span');
+      span.textContent = '别人的问题';
+      line.append(span);
+      queryText.append(srLabel, line);
+      turn.append(queryText);
+      scroller.append(turn);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    const opts = options();
+    const result = adapter.sendAndStream('我发送的问题', { ...opts, route: { id: null, accountIndex: 0 } });
+    const check = expect(result).rejects.toMatchObject({ code: 'CONVERSATION_NOT_FOUND' });
+    await vi.advanceTimersByTimeAsync(100);
+    await check;
+    expect(opts.onConversation).not.toHaveBeenCalled();
+  });
 });
 
 describe('model selection in a verified conversation', () => {
@@ -579,5 +698,159 @@ describe('model selection in a verified conversation', () => {
       expect(onConversation).toHaveBeenCalledWith(id);
       expect(onAttachments).toHaveBeenCalledWith([expect.objectContaining({ filename: 'result.png' })]);
     }
+  });
+
+  it.each([
+    { name: 'Neon -> 氦', initial: 'Neon', target: 'helium' as const, expectedBtn: '氦' },
+    { name: '氦 -> Neon', initial: '氦', target: 'neon' as const, expectedBtn: 'Neon' }
+  ])('switches real gem-menu-item options bidirectionally ($name)', async ({ initial, target, expectedBtn }) => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const button = doc.querySelector('bard-mode-switcher button') as HTMLElement;
+    button.textContent = initial;
+    button.setAttribute('aria-label', `打开模式选择器，当前模式为“${initial}”`);
+
+    const makeMenuItem = (labelText: string, sublabelText: string, opts?: { selected?: boolean; badge?: string }) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const content = doc.createElement('gem-menu-item-content');
+      content.className = opts?.selected
+        ? 'selected checkmark-only ng-star-inserted'
+        : 'ng-star-inserted';
+      const labelContainer = doc.createElement('div');
+      labelContainer.className = 'label-container';
+      const label = doc.createElement('span');
+      label.className = 'label';
+      label.textContent = ` ${labelText} `;
+      const sublabel = doc.createElement('div');
+      sublabel.className = 'sublabel ng-star-inserted';
+      sublabel.textContent = sublabelText;
+      labelContainer.append(label, sublabel);
+      content.append(labelContainer);
+      if (opts?.badge) {
+        const trailing = doc.createElement('div');
+        trailing.className = 'trailing-container';
+        const badge = doc.createElement('div');
+        badge.className = 'badge trailing-badge';
+        badge.textContent = opts.badge;
+        trailing.append(badge);
+        content.append(trailing);
+      }
+      item.append(content);
+      return item;
+    };
+
+    const menu = doc.createElement('div');
+    menu.id = 'cdk-overlay-model-menu';
+    const autoItem = makeMenuItem('自动', '根据需求调整回答');
+    const heliumItem = makeMenuItem('日常帮助', '氦', { selected: initial === '氦', badge: '新' });
+    const neonItem = makeMenuItem('更深入的分析', 'Neon', { selected: initial === 'Neon' });
+    const carbonItem = makeMenuItem('代码和复杂工作', 'Carbon');
+    menu.append(autoItem, heliumItem, neonItem, carbonItem);
+
+    const onSelect = vi.fn((chosen: string) => {
+      button.textContent = chosen;
+      button.setAttribute('aria-label', `打开模式选择器，当前模式为“${chosen}”`);
+      menu.remove();
+    });
+    autoItem.addEventListener('click', () => onSelect('自动'));
+    heliumItem.addEventListener('click', () => onSelect('氦'));
+    neonItem.addEventListener('click', () => onSelect('Neon'));
+    carbonItem.addEventListener('click', () => onSelect('Carbon'));
+
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-controls', menu.id);
+      doc.body.append(menu);
+    });
+
+    const url = 'https://gemini.google.com/app/' + id;
+    const sendClick = vi.fn(() => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = `reply from ${button.textContent}`;
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const onConversation = vi.fn();
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('test switch', {
+      route: { id, accountIndex: 0, switchModel: target },
+      newChat: false,
+      signal: new AbortController().signal,
+      onConversation,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toBe(`reply from ${expectedBtn}`);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(expectedBtn);
+    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(onConversation).toHaveBeenCalledWith(id);
+  });
+
+  it.each(['only-other-models', 'ambiguous-sublabel'])('rejects %s in real gem-menu-item DOM without sending', async scenario => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const button = doc.querySelector('bard-mode-switcher button') as HTMLElement;
+    button.textContent = '自动';
+    button.setAttribute('aria-label', '打开模式选择器，当前模式为“自动”');
+
+    const makeMenuItem = (labelText: string, sublabelText: string) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const content = doc.createElement('gem-menu-item-content');
+      const labelContainer = doc.createElement('div');
+      labelContainer.className = 'label-container';
+      const label = doc.createElement('span');
+      label.className = 'label';
+      label.textContent = ` ${labelText} `;
+      const sublabel = doc.createElement('div');
+      sublabel.className = 'sublabel ng-star-inserted';
+      sublabel.textContent = sublabelText;
+      labelContainer.append(label, sublabel);
+      content.append(labelContainer);
+      item.append(content);
+      return item;
+    };
+
+    const menu = doc.createElement('div');
+    menu.id = 'cdk-overlay-model-menu';
+    menu.append(
+      makeMenuItem('自动', '根据需求调整回答'),
+      makeMenuItem('代码和复杂工作', 'Carbon')
+    );
+    if (scenario === 'ambiguous-sublabel') {
+      menu.append(
+        makeMenuItem('更深入的分析', 'Neon'),
+        makeMenuItem('实验版分析', 'Neon')
+      );
+    }
+
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-controls', menu.id);
+      doc.body.append(menu);
+    });
+
+    const sendClick = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const url = 'https://gemini.google.com/app/' + id;
+    const result = new GeminiAdapter(doc, () => url).sendAndStream('test reject', {
+      route: { id, accountIndex: 0, switchModel: 'neon' },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    const check = expect(result).rejects.toMatchObject({ code: 'MODEL_SWITCH_UNSUPPORTED' });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check;
+    expect(sendClick).not.toHaveBeenCalled();
   });
 });

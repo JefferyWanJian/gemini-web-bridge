@@ -226,7 +226,7 @@ export class LocalBridgeClient {
         this.reconnectAttempt = 0;
         this.lastDaemonSeenAt = Date.now();
         this.lastPingAt = 0;
-        const version = chrome.runtime.getManifest?.().version ?? '1.2.1';
+        const version = chrome.runtime.getManifest?.().version ?? '1.2.2';
         this.send({ type: 'HELLO', fixedConversations: true, fixedModelSwitch: true, extensionVersion: version });
         this.sendStatusReport();
       });

@@ -8,7 +8,7 @@ import { ensureAuthConfig, getAuthFilePath } from './auth.mjs';
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = {
   name: 'gemini-web-bridge',
-  version: '1.2.1'
+  version: '1.2.2'
 };
 
 const TOOLS = [

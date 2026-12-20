@@ -15,7 +15,7 @@ import {
 import { conversationStore, museTasks, parseRoute } from './conversations.mjs';
 import { upgradeToWebSocket } from './ws-server.mjs';
 
-const SERVER_VERSION = '1.2.1';
+const SERVER_VERSION = '1.2.2';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;

@@ -82,10 +82,42 @@ export class GeminiAdapter {
     return buttons.length === 1 ? buttons[0] : undefined;
   }
 
-  private matchesModel(element: HTMLElement | undefined, model: 'helium' | 'neon'): boolean {
-    if (!element) return false;
-    const label = (element.textContent || element.getAttribute('aria-label') || '').trim();
+  private matchesModelText(text: string, model: 'helium' | 'neon'): boolean {
+    const label = text.trim();
     return model === 'helium' ? /^(?:氦|helium)$/i.test(label) : /^neon$/i.test(label);
+  }
+
+  private matchesModel(
+    element: HTMLElement | undefined,
+    model: 'helium' | 'neon',
+    isMenuItem = false
+  ): boolean {
+    if (!element) return false;
+    const direct = (element.textContent || element.getAttribute('aria-label') || '').trim();
+    if (this.matchesModelText(direct, model)) return true;
+    if (!isMenuItem) return false;
+    const clone = element.cloneNode(true) as HTMLElement;
+    clone
+      .querySelectorAll('.trailing-badge, .badge, .leading-container')
+      .forEach(node => node.remove());
+    if (this.matchesModelText(clone.textContent ?? '', model)) return true;
+    return Array.from(clone.querySelectorAll('.sublabel, .label')).some(part =>
+      this.matchesModelText(part.textContent ?? '', model)
+    );
+  }
+
+  private extractUserQueryText(turn: Element | undefined): string {
+    if (!turn) return '';
+    const query = turn.querySelector('.query-text') ?? turn;
+    const lines = Array.from(query.querySelectorAll('.query-text-line'));
+    if (lines.length > 0) {
+      return lines.map(line => line.textContent ?? '').join('\n');
+    }
+    const clone = query.cloneNode(true) as Element;
+    clone
+      .querySelectorAll('.cdk-visually-hidden, .screen-reader-user-query-label')
+      .forEach(node => node.remove());
+    return clone.textContent ?? '';
   }
 
   private async selectModel(route: GeminiRoute, signal: AbortSignal): Promise<void> {
@@ -118,7 +150,7 @@ export class GeminiAdapter {
       if (!menu || !isElementVisible(menu)) continue;
       const items = Array.from(menu.querySelectorAll<HTMLElement>(
         '[role="menuitem"], [role="menuitemradio"], [role="option"]'
-      )).filter(item => isElementVisible(item) && this.matchesModel(item, model));
+      )).filter(item => isElementVisible(item) && this.matchesModel(item, model, true));
       if (!items.length) continue;
       const item = items[0];
       if (items.length !== 1 || !item || !isButtonEnabled(item) || item.closest('a')) throw unsupported();
@@ -290,8 +322,9 @@ export class GeminiAdapter {
           // Only bind a fresh URL when the submitted turn is visible in this document.
           const turns = this.doc.querySelectorAll('user-query');
           if (!turns.length && Date.now() - submittedAt < 5000) return true;
-          const query = turns[0]?.querySelector('.query-text') ?? turns[0];
-          if (turns.length !== 1 || normalize(query?.textContent ?? '') !== normalize(prompt)) return false;
+          if (turns.length !== 1 || normalize(this.extractUserQueryText(turns[0])) !== normalize(prompt)) {
+            return false;
+          }
         }
         actual = id;
         opts.onConversation?.(id);

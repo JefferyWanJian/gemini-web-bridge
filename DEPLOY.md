@@ -1,4 +1,4 @@
-# 1.2.1 固定对话与图片回复部署交接
+# 1.2.2 固定对话与图片回复部署交接
 
 部署包内的 REVISION 对应合并提交。先校验压缩包 SHA-256，再解压到独立临时目录，执行 `shasum -a 256 -c SHA256SUMS`。仅部署包内 bridge 和 dist，保留原有外部运行参数、配置与目录。包内 package.json 供版本核对，运行 daemon 和 MCP 无需安装依赖。
 
@@ -7,7 +7,7 @@
 1. 暂停 Muse 调度和其他调用。确认健康检查的 activeRequestId、extensionQueueState.activeTaskId 为空且两端队列为零。核对 LaunchAgent 实际启动入口、配置目录及 ego lite 已加载扩展的目录和 ID。备份对应运行文件、现有 conversations.json、muse-default.json 并记录原先不存在的文件。不要输出完整健康响应、认证配置、目录或地址。
 2. 保留原有 auth.json、config.json、publicBaseUrl 环境覆盖、附件目录和历史文件，保持 LaunchAgent、既有端口、代理和外部访问入口不变。不要把发布包解压到配置目录。若运行路径指向有用户差异的源码工作区，先由协调器决定独立部署位置，不覆盖用户修改。
 3. 在空闲窗口停止旧 daemon 的派发，替换受控部署副本的 bridge 和 dist，受控重启现有服务。保持 Chrome 扩展禁用。在同一个 ego lite 配置文件中对同一目录、同一扩展 ID 执行一次重新加载，不删除扩展、不另装、不清空浏览器存储。原连接设置由扩展本地存储保留。重启常驻 MCP，确认仅 ego lite 建立连接。若扩展 ID 或目录改变，先停止切换。
-4. 核验 /health 返回 serverVersion 和 extensionVersion 均为 1.2.1，extensionHealthy、fixedConversations 为 true，extensionStale 为 false，附件公开基址与切换前相同。健康检查不能证明网页模型或附件可用。
+4. 核验 /health 返回 serverVersion 和 extensionVersion 均为 1.2.2，extensionHealthy、fixedConversations 为 true，extensionStale 为 false，附件公开基址与切换前相同。健康检查不能证明网页模型或附件可用。
 
 ## 三任务绑定
 
