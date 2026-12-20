@@ -46,6 +46,7 @@ export type ExtensionToDaemonMessage =
       finalText: string;
       modelLabel: string | null;
       attachments?: AttachmentPayload[];
+      attachmentError?: string;
     }
   | {
       type: 'TASK_ERROR';
@@ -63,6 +64,41 @@ export type ExtensionToDaemonMessage =
       type: 'PONG';
       ts: number;
     };
+
+/**
+ * Removes any embedded credentials (userinfo, token-like query parameters,
+ * fragments) from a WebSocket URL before storing, displaying, or using it.
+ */
+export const LOCAL_BRIDGE_HEARTBEAT_STALE_MS = 60_000;
+
+export function isHeartbeatStale(
+  lastSeenAt: number,
+  now: number = Date.now(),
+  timeoutMs: number = LOCAL_BRIDGE_HEARTBEAT_STALE_MS
+): boolean {
+  return lastSeenAt > 0 && now - lastSeenAt > timeoutMs;
+}
+
+export function sanitizeLocalBridgeWsUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return '';
+    parsed.username = '';
+    parsed.password = '';
+    parsed.hash = '';
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (/token|auth|key|secret|credential|session/i.test(key)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
 
 export function isLoopbackWsUrl(rawUrl: string): boolean {
   try {

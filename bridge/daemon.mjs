@@ -19,7 +19,13 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
 const DEFAULT_MIN_INTERVAL_MS = 2_500;
-const HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
+
+function positiveNumber(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
 function safeTokenEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -91,11 +97,23 @@ export function createBridgeDaemon(options = {}) {
     typeof options.minIntervalMs === 'number' && options.minIntervalMs >= 0
       ? options.minIntervalMs
       : DEFAULT_MIN_INTERVAL_MS;
+  const heartbeatIntervalMs = positiveNumber(
+    options.heartbeatIntervalMs,
+    DEFAULT_HEARTBEAT_INTERVAL_MS
+  );
+  const heartbeatTimeoutMs = positiveNumber(options.heartbeatTimeoutMs, DEFAULT_HEARTBEAT_TIMEOUT_MS);
+  const acceptTimeoutMs = positiveNumber(options.acceptTimeoutMs, DEFAULT_ACCEPT_TIMEOUT_MS);
+  const minRequestTimeoutMs = positiveNumber(options.minRequestTimeoutMs, 5_000);
   const startedAt = Date.now();
 
   let extensionWs = null;
   let extensionVersion = null;
   let extensionQueueState = { activeTaskId: null, queueLength: 0 };
+  let extensionLastSeenAt = null;
+  let extensionLastPongAt = null;
+  let extensionStale = false;
+  let extensionLastError = null;
+  const socketCloseReasons = new WeakMap();
 
   let activeRequest = null;
   const pendingQueue = [];
@@ -114,12 +132,98 @@ export function createBridgeDaemon(options = {}) {
     if (!current) return;
     activeRequest = null;
     clearTimeout(current.timer);
+    if (current.acceptTimer) {
+      clearTimeout(current.acceptTimer);
+      current.acceptTimer = null;
+    }
     if (outcome.ok) {
       current.resolve(outcome);
     } else {
       current.reject(outcome.error);
     }
     scheduleNextDispatch();
+  }
+
+  function touchExtension(now = Date.now(), pong = false) {
+    if (!extensionWs || !extensionWs.isOpen) return;
+    extensionLastSeenAt = now;
+    if (pong) extensionLastPongAt = now;
+  }
+
+  function isExtensionTransportOpen() {
+    return Boolean(extensionWs && extensionWs.isOpen);
+  }
+
+  function isExtensionHealthy(now = Date.now()) {
+    if (!isExtensionTransportOpen() || extensionStale || extensionLastSeenAt === null) {
+      return false;
+    }
+    return now - extensionLastSeenAt <= heartbeatTimeoutMs;
+  }
+
+  function getExtensionAvailabilityError(now = Date.now()) {
+    if (!isExtensionTransportOpen()) {
+      if (extensionLastError?.code === 'EXTENSION_STALE') {
+        return {
+          statusCode: 503,
+          code: 'EXTENSION_STALE',
+          message: 'Chrome 扩展心跳超时，WebSocket 连接已过期，等待扩展自动重连'
+        };
+      }
+      return {
+        statusCode: 503,
+        code: 'EXTENSION_DISCONNECTED',
+        message: 'Chrome extension is not connected to GeminiWebBridge daemon'
+      };
+    }
+    if (!isExtensionHealthy(now)) {
+      return {
+        statusCode: 503,
+        code: 'EXTENSION_STALE',
+        message: 'Chrome 扩展心跳超时，WebSocket 连接已过期，请等待扩展自动重连'
+      };
+    }
+    return null;
+  }
+
+  function handleExtensionSocketClose(ws, closeCode, reasonText) {
+    if (extensionWs !== ws) return;
+    const override = socketCloseReasons.get(ws);
+    socketCloseReasons.delete(ws);
+    extensionWs = null;
+    extensionStale = false;
+    const info =
+      override ||
+      {
+        code: 'EXTENSION_DISCONNECTED',
+        message: `Chrome extension disconnected (code ${closeCode}${reasonText ? `: ${reasonText}` : ''})`
+      };
+    extensionLastError = { code: info.code, message: info.message };
+    if (activeRequest) {
+      finishActiveRequest({
+        ok: false,
+        error: Object.assign(new Error(info.message), {
+          statusCode: 503,
+          code: info.code
+        })
+      });
+    }
+  }
+
+  function closeStaleExtension(message) {
+    const ws = extensionWs;
+    if (!ws) return;
+    extensionStale = true;
+    extensionLastError = { code: 'EXTENSION_STALE', message };
+    socketCloseReasons.set(ws, { code: 'EXTENSION_STALE', message });
+    try {
+      if (ws.isOpen) ws.close(1001, 'heartbeat timeout');
+    } catch {
+      // ignore close failures
+    }
+    if (extensionWs === ws) {
+      handleExtensionSocketClose(ws, 1001, 'heartbeat timeout');
+    }
   }
 
   function decorateAttachments(metas) {
@@ -140,13 +244,17 @@ export function createBridgeDaemon(options = {}) {
 
   function scheduleNextDispatch() {
     if (activeRequest || pendingQueue.length === 0) return;
-    if (!extensionWs || !extensionWs.isOpen) {
+    const availability = getExtensionAvailabilityError();
+    if (availability) {
+      if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
+        closeStaleExtension(availability.message);
+      }
       while (pendingQueue.length > 0) {
         const item = pendingQueue.shift();
         item.reject(
-          Object.assign(new Error('Chrome extension is not connected to GeminiWebBridge daemon'), {
-            statusCode: 503,
-            code: 'EXTENSION_DISCONNECTED'
+          Object.assign(new Error(availability.message), {
+            statusCode: availability.statusCode,
+            code: availability.code
           })
         );
       }
@@ -168,7 +276,7 @@ export function createBridgeDaemon(options = {}) {
 
   function dispatchNextNow() {
     if (activeRequest || pendingQueue.length === 0) return;
-    if (!extensionWs || !extensionWs.isOpen) {
+    if (getExtensionAvailabilityError()) {
       scheduleNextDispatch();
       return;
     }
@@ -177,17 +285,32 @@ export function createBridgeDaemon(options = {}) {
     activeRequest = next;
     lastDispatchAt = Date.now();
 
-    next.timer = setTimeout(() => {
-      if (activeRequest?.requestId === next.requestId) {
-        if (extensionWs?.isOpen) {
-          extensionWs.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
+    next.acceptTimer = setTimeout(() => {
+      if (activeRequest?.requestId === next.requestId && !next.accepted) {
+        if (isExtensionHealthy()) {
+          extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
         }
         finishActiveRequest({
           ok: false,
-          error: Object.assign(new Error(`Gemini Web request timed out after ${next.timeoutMs}ms`), {
-            statusCode: 504,
-            code: 'TIMEOUT'
-          })
+          error: Object.assign(
+            new Error('Chrome 扩展未在限定时间内接单（扩展 Service Worker 可能失联或未响应）'),
+            { statusCode: 504, code: 'EXTENSION_NO_ACK' }
+          )
+        });
+      }
+    }, acceptTimeoutMs);
+
+    next.timer = setTimeout(() => {
+      if (activeRequest?.requestId === next.requestId) {
+        if (isExtensionHealthy()) {
+          extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
+        }
+        finishActiveRequest({
+          ok: false,
+          error: Object.assign(
+            new Error(`Gemini 生成超时（等待 ${next.timeoutMs}ms 未完成）`),
+            { statusCode: 504, code: 'TIMEOUT' }
+          )
         });
       }
     }, next.timeoutMs);
@@ -203,16 +326,25 @@ export function createBridgeDaemon(options = {}) {
   }
 
   function enqueueGeminiRequest({ prompt, newChat = true, timeoutMs = DEFAULT_TIMEOUT_MS, onChunk, accountIndex, preferPopup }) {
-    if (!extensionWs || !extensionWs.isOpen) {
+    const availability = getExtensionAvailabilityError();
+    if (availability) {
+      if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
+        closeStaleExtension(availability.message);
+      }
+      const message =
+        availability.code === 'EXTENSION_DISCONNECTED'
+          ? 'Chrome 扩展尚未连接到本地桥接服务。请在 Chrome 扩展弹窗中填写 Token 并开启连接。'
+          : availability.message;
       return Promise.reject(
-        Object.assign(
-          new Error('Chrome 扩展尚未连接到本地桥接服务。请在 Chrome 扩展弹窗中填写 Token 并开启连接。'),
-          { statusCode: 503, code: 'EXTENSION_DISCONNECTED' }
-        )
+        Object.assign(new Error(message), {
+          statusCode: availability.statusCode,
+          code: availability.code
+        })
       );
     }
 
-    const clampedTimeout = Math.min(Math.max(5_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS), MAX_TIMEOUT_MS);
+    const requestedTimeout = Number(timeoutMs) || DEFAULT_TIMEOUT_MS;
+    const clampedTimeout = Math.min(Math.max(minRequestTimeoutMs, requestedTimeout), MAX_TIMEOUT_MS);
     const requestId = `req_${randomUUID().slice(0, 12)}`;
 
     return new Promise((resolve, reject) => {
@@ -273,14 +405,29 @@ export function createBridgeDaemon(options = {}) {
         return;
 
       case 'PONG':
+        if (extensionWs) extensionLastPongAt = Date.now();
         return;
 
       case 'TASK_ACCEPTED':
+        if (activeRequest && activeRequest.requestId === msg.requestId) {
+          activeRequest.accepted = true;
+          if (activeRequest.acceptTimer) {
+            clearTimeout(activeRequest.acceptTimer);
+            activeRequest.acceptTimer = null;
+          }
+        }
         return;
 
       case 'TASK_CHUNK':
-        if (activeRequest && activeRequest.requestId === msg.requestId && activeRequest.onChunk) {
-          activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
+        if (activeRequest && activeRequest.requestId === msg.requestId) {
+          activeRequest.accepted = true;
+          if (activeRequest.acceptTimer) {
+            clearTimeout(activeRequest.acceptTimer);
+            activeRequest.acceptTimer = null;
+          }
+          if (activeRequest.onChunk) {
+            activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
+          }
         }
         return;
 
@@ -292,22 +439,35 @@ export function createBridgeDaemon(options = {}) {
         ) {
           activeRequest.settlingAttachments = true;
           clearTimeout(activeRequest.timer);
+          if (activeRequest.acceptTimer) {
+            clearTimeout(activeRequest.acceptTimer);
+            activeRequest.acceptTimer = null;
+          }
           const finalText = typeof msg.finalText === 'string' ? msg.finalText : '';
           const modelLabel = msg.modelLabel ?? 'gemini-web';
           const taskId = msg.taskId ?? null;
           const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          const extensionAttachmentError =
+            typeof msg.attachmentError === 'string' && msg.attachmentError.trim()
+              ? msg.attachmentError.trim()
+              : '';
           void attachmentStore
             .saveAll(rawAttachments)
-            .then((metas) => decorateAttachments(metas))
-            .catch(() => [])
-            .then((attachments) => {
+            .then((metas) => ({ metas, saveError: '' }))
+            .catch((err) => ({
+              metas: [],
+              saveError: `附件回传落盘失败：${err instanceof Error ? err.message : String(err)}`
+            }))
+            .then(({ metas, saveError }) => {
               if (activeRequest?.requestId !== msg.requestId) return;
+              const attachmentError = extensionAttachmentError || saveError || undefined;
               finishActiveRequest({
                 ok: true,
                 finalText,
                 modelLabel,
                 taskId,
-                attachments
+                attachments: decorateAttachments(metas),
+                ...(attachmentError ? { attachmentError } : {})
               });
             });
         }
@@ -315,8 +475,14 @@ export function createBridgeDaemon(options = {}) {
 
       case 'TASK_ERROR':
         if (activeRequest && activeRequest.requestId === msg.requestId) {
+          if (activeRequest.acceptTimer) {
+            clearTimeout(activeRequest.acceptTimer);
+            activeRequest.acceptTimer = null;
+          }
+          const statusCode =
+            msg.code === 'TIMEOUT' || msg.code === 'PAGE_UNRESPONSIVE' ? 504 : 502;
           const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
-            statusCode: msg.code === 'TIMEOUT' ? 504 : 502,
+            statusCode,
             code: msg.code || 'INTERNAL_ERROR'
           });
           finishActiveRequest({ ok: false, error: err });
@@ -326,11 +492,24 @@ export function createBridgeDaemon(options = {}) {
   }
 
   function getStatusPayload() {
+    const now = Date.now();
+    const transportOpen = isExtensionTransportOpen();
+    const healthy = isExtensionHealthy(now);
     return {
       ok: true,
       serverVersion: SERVER_VERSION,
-      extensionConnected: Boolean(extensionWs && extensionWs.isOpen),
+      extensionConnected: healthy,
+      extensionSocketOpen: transportOpen,
+      extensionHealthy: healthy,
+      extensionStale: transportOpen && !healthy,
       extensionVersion,
+      extensionLastSeenAgeMs:
+        extensionLastSeenAt === null ? null : Math.max(0, now - extensionLastSeenAt),
+      extensionLastPongAgeMs:
+        extensionLastPongAt === null ? null : Math.max(0, now - extensionLastPongAt),
+      extensionLastError: extensionLastError?.code ?? null,
+      heartbeatIntervalMs,
+      heartbeatTimeoutMs,
       activeRequestId: activeRequest?.requestId ?? null,
       daemonQueueLength: pendingQueue.length,
       extensionQueueState,
@@ -467,6 +646,9 @@ export function createBridgeDaemon(options = {}) {
         if (Array.isArray(result.attachments) && result.attachments.length > 0) {
           responseBody.attachments = result.attachments;
         }
+        if (result.attachmentError) {
+          responseBody.attachmentError = result.attachmentError;
+        }
         return sendJson(res, 200, responseBody);
       } catch (err) {
         return sendJson(res, err.statusCode || 500, {
@@ -526,17 +708,25 @@ export function createBridgeDaemon(options = {}) {
               model,
               content: result.finalText,
               created,
-              attachments: result.attachments
+              attachments: result.attachments,
+              attachmentError: result.attachmentError
             })
           );
         }
 
-        if (!extensionWs || !extensionWs.isOpen) {
+        const streamAvailability = getExtensionAvailabilityError();
+        if (streamAvailability) {
+          if (isExtensionTransportOpen() && streamAvailability.code === 'EXTENSION_STALE') {
+            closeStaleExtension(streamAvailability.message);
+          }
           return sendJson(res, 503, {
             error: {
-              message: 'Chrome extension is not connected to GeminiWebBridge daemon.',
+              message: streamAvailability.message,
               type: 'service_unavailable_error',
-              code: 'extension_disconnected'
+              code:
+                streamAvailability.code === 'EXTENSION_STALE'
+                  ? 'extension_stale'
+                  : 'extension_disconnected'
             }
           });
         }
@@ -623,6 +813,9 @@ export function createBridgeDaemon(options = {}) {
             if (Array.isArray(result.attachments) && result.attachments.length > 0) {
               finalChunk.attachments = result.attachments;
             }
+            if (result.attachmentError) {
+              finalChunk.attachmentError = result.attachmentError;
+            }
             writeSse(finalChunk);
             writeSse('[DONE]');
             res.end();
@@ -657,26 +850,33 @@ export function createBridgeDaemon(options = {}) {
 
   function attachExtensionSocket(ws) {
     if (extensionWs && extensionWs !== ws) {
+      socketCloseReasons.set(extensionWs, {
+        code: 'EXTENSION_DISCONNECTED',
+        message: 'replaced by newer extension connection'
+      });
       extensionWs.close(1000, 'replaced by newer extension connection');
     }
     extensionWs = ws;
+    extensionStale = false;
+    extensionLastError = null;
+    extensionLastSeenAt = Date.now();
+    extensionLastPongAt = null;
+    extensionQueueState = { activeTaskId: null, queueLength: 0 };
 
     // SimpleWebSocket emits close after error. Keep the daemon alive on reset.
     ws.on('error', () => {});
-    ws.on('message', (text) => handleExtensionMessage(text));
-    ws.on('close', () => {
-      if (extensionWs === ws) {
-        extensionWs = null;
-        if (activeRequest) {
-          finishActiveRequest({
-            ok: false,
-            error: Object.assign(new Error('Chrome extension disconnected during active task'), {
-              statusCode: 503,
-              code: 'EXTENSION_DISCONNECTED'
-            })
-          });
-        }
-      }
+    if (typeof ws.on === 'function') {
+      ws.on('pong', () => {
+        if (extensionWs === ws) touchExtension(Date.now(), true);
+      });
+    }
+    ws.on('message', (text) => {
+      if (extensionWs !== ws) return;
+      touchExtension();
+      handleExtensionMessage(text);
+    });
+    ws.on('close', (closeCode, reasonText) => {
+      handleExtensionSocketClose(ws, closeCode, reasonText);
     });
   }
 
@@ -709,11 +909,15 @@ export function createBridgeDaemon(options = {}) {
   });
 
   const heartbeat = setInterval(() => {
-    if (extensionWs && extensionWs.isOpen) {
-      extensionWs.ping(String(Date.now()));
-      extensionWs.sendJson({ type: 'PING', ts: Date.now() });
+    if (!extensionWs || !extensionWs.isOpen) return;
+    const now = Date.now();
+    if (!isExtensionHealthy(now)) {
+      closeStaleExtension('Chrome 扩展心跳超时，连接已过期');
+      return;
     }
-  }, HEARTBEAT_INTERVAL_MS);
+    extensionWs.ping(String(now));
+    extensionWs.sendJson({ type: 'PING', ts: now });
+  }, heartbeatIntervalMs);
   heartbeat.unref?.();
 
   function getActualPort() {
@@ -745,6 +949,10 @@ export function createBridgeDaemon(options = {}) {
       clearInterval(heartbeat);
       clearCooldownTimer();
       if (extensionWs) {
+        socketCloseReasons.set(extensionWs, {
+          code: 'SHUTDOWN',
+          message: 'Daemon shutting down'
+        });
         extensionWs.close(1001, 'server shutting down');
         extensionWs = null;
       }

@@ -30,6 +30,7 @@
 - **本地 MCP Server（`stdio`）**：提供 `ask_gemini_web` 与 `gemini_bridge_status` 工具，启动时如本机守护进程未运行可自动拉起；默认每次开启新对话（`new_chat: true`）以隔离多工作区上下文。
 - **本地 OpenAI 兼容端点**：同一守护进程暴露 `/v1/models`、`/v1/chat/completions`（支持非流式与 `stream: true` 增量 SSE）及 `/health`。
 - **附件回传层**：自动提取 Gemini 助手回复区生成的图片、PDF/Office/zip/代码/文本文件与 Canvas 文本，落盘到 `~/GeminiBridgeFiles/<YYYY-MM-DD>/` 并通过 Bearer 鉴权下载接口回传给远程调用方。
+- **心跳/过期连接与受控恢复**：daemon 以心跳判断扩展连接健康度并拒绝向过期连接派发任务；扩展重载后对旧 Gemini 标签页做内容脚本就绪探测与受控注入恢复（保留已有对话）；相同 taskId 幂等执行避免重复生成；区分扩展未接单、页面未响应、Gemini 超时与附件回传失败诊断。
 - **Token 鉴权与回环隔离**：本机守护进程仅监听 `127.0.0.1`，所有 HTTP 与 WebSocket 请求均需校验本机随机生成的 Bearer Token（新版扩展通过 WebSocket 子协议传递凭据，连接地址中不含 Token）；扩展侧强制拒绝非 `127.0.0.1` / `localhost` / `[::1]` 的 WebSocket 连接地址。
 - **全局串行队列与限速**：无论本地有多少个并行 Agent 同时发起请求，守护进程与扩展均按 FIFO 严格串行调度，并强制保持最小发送间隔，降低高频并发风险。
 - **本地敏感凭据扫描**：转发给网页端前默认扫描常见敏感凭据模式（API Key、AWS Key、PEM 私钥、JWT、GitHub PAT、Bearer Token 等），命中即拦截。
@@ -198,6 +199,81 @@ curl -fL -H "Authorization: Bearer $TOKEN" \
   -o report.pdf
 unset TOKEN
 ```
+
+### 7. 运行维护、受控部署与验收
+
+#### 7.1 受控部署、启动与重启
+
+- **手动前台启动**：`npm run bridge:daemon`（仅监听 `127.0.0.1:18765`）。
+- **LaunchAgent 常驻部署**：在 `~/Library/LaunchAgents/` 放置一个仅托管本机 daemon 的 plist（文件名和 Label 使用你自己的通用命名，例如 `com.example.gemini-web-bridge`），示例：
+
+  ```xml
+  <key>Label</key><string>com.example.gemini-web-bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/path/to/GeminiWebBridge/bridge/daemon.mjs</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/gemini-web-bridge.out.log</string>
+  <key>StandardErrorPath</key><string>/tmp/gemini-web-bridge.err.log</string>
+  ```
+
+  加载/启用后，daemon 退出（崩溃、重启、睡眠唤醒后）会被 LaunchAgent 自动拉起；本地 MCP 客户端在 daemon 不可用时也会尝试自动拉起。守护进程不会把 Token 写入日志。
+- **受控重启流程**：
+  1. 先确认没有进行中的请求：`curl -s http://127.0.0.1:18765/health` 中 `activeRequestId` 为 `null` 且 `daemonQueueLength` 为 `0`。
+  2. 重启 LaunchAgent（例如 `launchctl kickstart -k gui/$(id -u)/com.example.gemini-web-bridge`），或结束进程后等待 LaunchAgent/MCP 自动拉起；扩展会在约 2 秒内自动重连。
+  3. 确认健康（输出不含 Token）：
+
+     ```bash
+     curl -s http://127.0.0.1:18765/health
+     ```
+
+     期望 `extensionConnected=true`、`extensionHealthy=true`、`extensionSocketOpen=true`、`extensionStale=false`、`extensionLastError=null`，且 `attachmentsPublicBaseUrl` 为持久化配置的远程/Tailscale 基址。
+- **Token 轮换**：运行 `npm run bridge:token` 后重启 daemon，并在 Chrome 扩展弹窗重新保存新 Token；旧 Token 请求应返回 `401`。切勿在终端回显、日志、Issue 或 PR 中输出 Token。
+- **非敏感配置分离**：`~/.gemini-web-bridge/auth.json`（`0600`）仅保存 Token/端口；`~/.gemini-web-bridge/config.json`（`0600`）只保存 `publicBaseUrl` 等非敏感配置，勿提交到仓库。
+
+#### 7.2 扩展重载与旧 Gemini 标签页受控恢复
+
+- 更新扩展代码后执行 `npm run build`，在 `chrome://extensions/` 点击 **GeminiWebBridge** 的“重新加载”。`manifest.json` 包含 `scripting` 权限，用于重载后向既有 Gemini 标签页受控注入内容脚本。
+- 派发任务前后台会先向目标标签页发送 `GET_GEMINI_TASK` 做就绪探测：
+  - **就绪**：直接使用该标签页，不刷新、不跳转，已有 Gemini 对话保持不变。
+  - **缺少接收端**（Chrome 报 `Receiving end does not exist`，常见于扩展重载后的旧标签页）：通过 `chrome.scripting.executeScript` 将当前 `content-gemini.js` 注入现有文档，随后重试探测；不整页刷新，以保护已有对话。
+  - **页面超时/仍无响应**：返回 `PAGE_UNRESPONSIVE` 并附带原因（`unresponsive` / `injection_failed`），不会自动导航或改写已有对话。
+- **避免重复生成**：
+  - 任务成功下发到内容脚本后会记录 `dispatchedAt` 标记。
+  - 若扩展重载/页面失联导致旧内容脚本状态丢失，后台会中止该任务并报 `PAGE_UNRESPONSIVE`，不会自动重发提示词。
+  - 内容脚本对相同 `taskId` 做幂等保护：执行中重复投递不会重启任务，已完成任务的重复投递会回放缓存结果而不是再次生成。
+- 重载验收：保留一个已有 Gemini 对话标签页 → 重新加载扩展 → 发起 `new_chat=false` 请求，确认页面未刷新、对话未丢失且回复与附件正常；同一任务重发不会产生第二次生成。
+
+#### 7.3 睡眠唤醒与心跳验收
+
+- daemon 每 20 秒向扩展发送应用层 `PING`（同时发送 WebSocket ping）；超过 45 秒未收到扩展任何消息（含 `PONG`/`STATUS_REPORT` 等）即判定连接过期：健康状态返回 `extensionStale=true`、`extensionConnected=false`，主动关闭过期 socket，并在派发时拒绝返回 `EXTENSION_STALE`（不会向死连接发任务）。扩展侧超过 60 秒未收到 daemon 消息也会在下次 alarm/`ensureConnected` 时主动重连。
+- **验收步骤**：
+  1. 让 Mac 进入睡眠后唤醒（或模拟断网/daemon 重启）；观察扩展约 2 秒内自动重连。
+  2. 请求 `GET /health`，确认 `extensionConnected=true`、`extensionHealthy=true`、`extensionStale=false`、`extensionSocketOpen=true`，且 `extensionLastPongAgeMs` 处于心跳间隔内、`extensionLastError=null`。
+  3. 发起一次简单 `ask_gemini_web` 确认文本正常；再生成一次图片/文档附件，确认元信息、落盘目录及 Bearer 下载均正常。
+  4. 若睡眠/重启期间有请求等待，可能快速得到 `EXTENSION_STALE`/`EXTENSION_DISCONNECTED` 而不是长时间假死；待连接恢复后重新发起即可。
+
+#### 7.4 故障诊断与错误码
+
+| 错误码/字段 | 典型含义 | 建议处理 |
+| --- | --- | --- |
+| `EXTENSION_DISCONNECTED` (503) | 扩展 WebSocket 未连接 | 检查扩展弹窗开关/Token 与 daemon 是否运行，等待自动重连 |
+| `EXTENSION_STALE` (503) | 扩展连接心跳超时（socket 可能仍显示打开但已失活） | 无需手动操作，daemon 会关闭过期连接，扩展约 2 秒内重连 |
+| `EXTENSION_NO_ACK` (504) | 扩展已连接但 15 秒内未接单（`TASK_ACCEPTED`），常见于扩展 Service Worker 失联 | 检查扩展后台/弹窗状态，稍后重试 |
+| `PAGE_UNRESPONSIVE` (504) | 内容脚本缺失/注入失败/未响应，或发送后 20 秒内 Gemini 页面未产生响应 | 查看原因字段；必要时手动刷新 Gemini 标签页；后台不会重复发送提示词 |
+| `TIMEOUT` (504) | 已接单但 Gemini 生成超过请求 `timeout_ms` | 可增大 `timeout_ms` 或稍后重试 |
+| `AUTH_REQUIRED` / `GEMINI_BLOCKED` / `GEMINI_RATE_LIMITED` / `SELECTOR_FAILED` | Gemini 登录/风控/限流/页面选择器异常 | 在浏览器完成登录/验证或更新选择器 |
+| `attachmentError` 或附件项 `stored:false, rejected:true, reason` | 附件提取/落盘失败或单文件被安全策略拒绝（如 `file_too_large`、`executable_not_allowed`、`invalid_base64`） | 文本回复仍保留；按 `reason` 修正或重新生成 |
+| `attachmentError` 包含 `附件回传落盘失败` | daemon 写盘异常 | 检查输出目录权限与磁盘空间 |
+
+#### 7.5 WebSocket URL 与日志脱敏
+
+- 运行时扩展连接地址固定为 `ws://127.0.0.1:18765/ws`，不包含查询参数 Token 或 `user:pass@` 凭据；Token 仅通过 WebSocket 子协议 `gemini-bridge, auth.<hex>` 传递。
+- 扩展保存/展示的 `wsUrl` 会自动清洗：移除 URL 中的 username/password、`token/auth/key/secret/credential/session` 查询参数与 fragment。
+- daemon 启动日志与错误日志只输出 host/port、配置文件路径、附件目录等非敏感信息，不输出 Token。
 
 ## 安全说明
 

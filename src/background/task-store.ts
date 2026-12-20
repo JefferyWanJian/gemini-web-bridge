@@ -169,6 +169,22 @@ export class SessionTaskStore {
     });
   }
 
+  markTaskDispatched(
+    taskId: string,
+    nowMs: number = Date.now()
+  ): Promise<SessionTask | null> {
+    return this.runExclusive(async () => {
+      await this.ensureLoadedUnlocked();
+      const active = this.state.activeTask;
+      if (!active || active.taskId !== taskId || active.status !== 'running') {
+        return null;
+      }
+      active.dispatchedAt = nowMs;
+      await this.persistUnlocked();
+      return structuredClone(active);
+    });
+  }
+
   updateModelAndTimeout(
     taskId: string,
     modelLabel: string,

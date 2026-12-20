@@ -1,12 +1,14 @@
 import type { AttachmentDescriptor } from '../shared/attachments';
 import {
   BridgeCommand,
+  BridgeErrorCode,
   LIMITS,
   LOCAL_BRIDGE_ALARM_NAME,
   LOCAL_BRIDGE_SOURCE_TAB_ID,
   SessionTask,
   WATCHDOG_ALARM_NAME
 } from '../shared/types';
+import { ensureGeminiContentReady, isMissingReceiverError } from './content-readiness';
 import { LocalBridgeClient } from './local-bridge';
 import { ensureGeminiTab, isGeminiChatUrl } from './tab-manager';
 import { SessionTaskStore } from './task-store';
@@ -67,6 +69,26 @@ async function isTabAlive(tabId: number): Promise<boolean> {
   }
 }
 
+function getReadinessApis() {
+  return {
+    tabs: { get: (tabId: number) => chrome.tabs.get(tabId) },
+    sendMessage: (tabId: number, message: BridgeCommand) =>
+      chrome.tabs.sendMessage(tabId, message) as Promise<unknown>,
+    scripting: chrome.scripting
+      ? {
+          executeScript: (injection: { target: { tabId: number }; files: string[] }) =>
+            chrome.scripting.executeScript({
+              target: injection.target,
+              files: injection.files
+            })
+        }
+      : undefined,
+    timeoutMs: 2_000,
+    retries: 6,
+    retryDelayMs: 200
+  };
+}
+
 async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<void> {
   const current = await chrome.tabs.get(tabId).catch(() => null);
   if (current?.status === 'complete') {
@@ -75,7 +97,11 @@ async function waitForTabComplete(tabId: number, timeoutMs = 15_000): Promise<vo
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error('Gemini tab load timeout'));
+      reject(
+        Object.assign(new Error('Gemini 标签页加载超时（页面未响应）'), {
+          code: 'PAGE_UNRESPONSIVE'
+        })
+      );
     }, timeoutMs);
 
     const listener = (updatedId: number, info: chrome.tabs.TabChangeInfo) => {
@@ -98,13 +124,26 @@ async function sendWithRetry(tabId: number, command: BridgeCommand, attempts = 4
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/Receiving end does not exist/i.test(msg) || i === attempts - 1) {
+      if (!isMissingReceiverError(err)) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+      if (i === attempts - 1) break;
+      const recovery = await ensureGeminiContentReady(tabId, getReadinessApis());
+      if (!recovery.ready) {
+        throw Object.assign(
+          new Error(
+            `Gemini 页面内容脚本未就绪（${recovery.reason ?? 'unresponsive'}）：${recovery.error ?? '页面未响应'}`
+          ),
+          { code: 'PAGE_UNRESPONSIVE' }
+        );
+      }
+      await new Promise((r) => setTimeout(r, 250 * (i + 1)));
     }
   }
-  throw lastErr;
+  throw Object.assign(
+    lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? '发送任务失败')),
+    { code: 'PAGE_UNRESPONSIVE' }
+  );
 }
 
 async function dispatchToGemini(
@@ -132,6 +171,16 @@ async function dispatchToGemini(
     await store.bindGeminiTab(task.taskId, target.tabId, target.mode);
     await waitForTabComplete(target.tabId);
 
+    const readiness = await ensureGeminiContentReady(target.tabId, getReadinessApis());
+    if (!readiness.ready) {
+      throw Object.assign(
+        new Error(
+          `Gemini 页面内容脚本未就绪（${readiness.reason ?? 'unresponsive'}）：${readiness.error ?? '页面未响应'}`
+        ),
+        { code: 'PAGE_UNRESPONSIVE' }
+      );
+    }
+
     const command: BridgeCommand = {
       type: 'EXECUTE_ON_GEMINI',
       payload: {
@@ -141,11 +190,19 @@ async function dispatchToGemini(
       }
     };
     await sendWithRetry(target.tabId, command);
+    await store.markTaskDispatched(task.taskId);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const errMsg = `无法连接 Gemini 标签页：${message}`;
-    const res = await store.failTask(task.taskId, 'INTERNAL_ERROR', errMsg);
-    localBridge.notifyError(task.taskId, 'INTERNAL_ERROR', errMsg);
+    const failureCode: BridgeErrorCode =
+      err && typeof err === 'object' && (err as { code?: unknown }).code === 'PAGE_UNRESPONSIVE'
+        ? 'PAGE_UNRESPONSIVE'
+        : 'INTERNAL_ERROR';
+    const errMsg =
+      failureCode === 'PAGE_UNRESPONSIVE'
+        ? `Gemini 页面未响应：${message}`
+        : `无法连接 Gemini 标签页：${message}`;
+    const res = await store.failTask(task.taskId, failureCode, errMsg);
+    localBridge.notifyError(task.taskId, failureCode, errMsg);
     if (res.nextToRun) {
       await dispatchToGemini(res.nextToRun);
     }
@@ -180,13 +237,45 @@ function notifyLocalBridgeIfTaskFailed(prevActive: SessionTask | null, nextLastC
   }
 }
 
+async function failTaskAndContinue(
+  taskId: string,
+  code: BridgeErrorCode,
+  message: string
+): Promise<void> {
+  const res = await store.failTask(taskId, code, message);
+  localBridge.notifyError(taskId, code, message);
+  if (res.nextToRun) {
+    await dispatchToGemini(res.nextToRun);
+  }
+}
+
 // Reconcile state synchronously enqueued on SW cold start; all handlers await bootPromise first
 const bootPromise = store
   .reconcileState(Date.now(), isTabAlive)
   .then(async (res) => {
     await localBridge.init();
-    if (res.nextToRun) {
-      await dispatchToGemini(res.nextToRun);
+    let nextToRun = res.nextToRun;
+    const active = res.state.activeTask;
+    if (active && active.geminiTabId !== null) {
+      const readiness = await ensureGeminiContentReady(active.geminiTabId, getReadinessApis());
+      if (readiness.ready && readiness.taskId === active.taskId) {
+        // The content script is still executing this task (SW wake, not a tab reload).
+      } else if (!active.dispatchedAt) {
+        // The prompt was never confirmed as submitted to the page, so dispatching is safe.
+        await dispatchToGemini(active);
+      } else {
+        const reason = readiness.ready
+          ? '扩展重载后原任务的内容脚本状态已丢失，已停止该任务以避免重复生成，请重新发起'
+          : `扩展重载或页面失联后内容脚本未就绪（${readiness.reason ?? 'unresponsive'}），已停止该任务以避免重复生成`;
+        const fail = await store.failTask(active.taskId, 'PAGE_UNRESPONSIVE', reason);
+        localBridge.notifyError(active.taskId, 'PAGE_UNRESPONSIVE', reason);
+        if (fail.nextToRun) nextToRun = fail.nextToRun;
+      }
+    } else if (active && active.geminiTabId === null && !active.dispatchedAt) {
+      await dispatchToGemini(active);
+    }
+    if (nextToRun) {
+      await dispatchToGemini(nextToRun);
     }
   });
 
@@ -239,8 +328,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       // Gemini assigns a conversation URL via history.pushState on the first reply.
       // Only a replaced document loses its running content-script task.
       if (!leftGeminiOrigin) {
-        const reply = await chrome.tabs.sendMessage(tabId, { type: 'GET_GEMINI_TASK' }).catch(() => null);
-        if (reply?.taskId === prevActive.taskId || store.getSnapshot().activeTask?.taskId !== prevActive.taskId) return;
+        const readiness = await ensureGeminiContentReady(tabId, getReadinessApis());
+        if (readiness.ready && readiness.taskId === prevActive.taskId) return;
+        if (store.getSnapshot().activeTask?.taskId !== prevActive.taskId) return;
+        if (readiness.ready && !prevActive.dispatchedAt) {
+          void dispatchToGemini(prevActive);
+          return;
+        }
+        const reason = readiness.ready
+          ? '扩展重载或页面刷新导致原任务内容脚本状态丢失，已停止该任务以避免重复生成'
+          : `Gemini 页面未响应（${readiness.reason ?? 'unresponsive'}），已停止当前任务`;
+        await failTaskAndContinue(prevActive.taskId, 'PAGE_UNRESPONSIVE', reason);
+        return;
       }
       const res = await store.handleTabClosedOrNavigated(tabId, 'TAB_NAVIGATED');
       notifyLocalBridgeIfTaskFailed(prevActive, res.state.lastCompletedTask);
@@ -348,12 +447,22 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           ...(typeof item.responseIndex === 'number' ? { responseIndex: item.responseIndex } : {}),
           ...(typeof item.order === 'number' ? { order: item.order } : {})
         }));
+        const attachmentError =
+          typeof message.payload.attachmentError === 'string' && message.payload.attachmentError.trim()
+            ? message.payload.attachmentError.trim()
+            : undefined;
         const res = await store.completeTask(
           message.payload.taskId,
           message.payload.finalText,
           attachmentDescriptors
         );
-        localBridge.notifyDone(message.payload.taskId, message.payload.finalText, modelLabel, attachments);
+        localBridge.notifyDone(
+          message.payload.taskId,
+          message.payload.finalText,
+          modelLabel,
+          attachments,
+          attachmentError
+        );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);
         }

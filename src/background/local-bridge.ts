@@ -1,7 +1,9 @@
 import {
   DaemonToExtensionMessage,
   ExtensionToDaemonMessage,
-  isLoopbackWsUrl
+  isHeartbeatStale,
+  isLoopbackWsUrl,
+  sanitizeLocalBridgeWsUrl
 } from '../shared/local-bridge-protocol';
 import type { AttachmentPayload } from '../shared/attachments';
 import {
@@ -36,6 +38,8 @@ export class LocalBridgeClient {
   private lastError: string | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastDaemonSeenAt = 0;
+  private lastPingAt = 0;
 
   private readonly requestToTask = new Map<string, string>();
   private readonly taskToRequest = new Map<string, string>();
@@ -58,12 +62,13 @@ export class LocalBridgeClient {
     try {
       const raw = await chrome.storage.local.get(LOCAL_BRIDGE_CONFIG_KEY);
       const saved = raw[LOCAL_BRIDGE_CONFIG_KEY] as Partial<LocalBridgeConfig> | undefined;
+      const savedWsUrl =
+        typeof saved?.wsUrl === 'string' && saved.wsUrl.trim()
+          ? saved.wsUrl.trim()
+          : DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl;
       this.config = {
         enabled: Boolean(saved?.enabled),
-        wsUrl:
-          typeof saved?.wsUrl === 'string' && saved.wsUrl.trim()
-            ? saved.wsUrl.trim()
-            : DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl,
+        wsUrl: sanitizeLocalBridgeWsUrl(savedWsUrl) || DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl,
         token: typeof saved?.token === 'string' ? saved.token.trim() : ''
       };
     } catch {
@@ -73,9 +78,15 @@ export class LocalBridgeClient {
   }
 
   async updateConfig(next: LocalBridgeConfig): Promise<LocalBridgeStatus> {
+    const rawWsUrl = next.wsUrl.trim() || DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl;
+    const sanitizedWsUrl = sanitizeLocalBridgeWsUrl(rawWsUrl);
+    if (!sanitizedWsUrl) {
+      this.lastError = '无效的 WebSocket URL';
+      return this.getStatus();
+    }
     const normalized: LocalBridgeConfig = {
       enabled: Boolean(next.enabled),
-      wsUrl: next.wsUrl.trim() || DEFAULT_LOCAL_BRIDGE_CONFIG.wsUrl,
+      wsUrl: sanitizedWsUrl,
       token: next.token.trim()
     };
 
@@ -99,16 +110,28 @@ export class LocalBridgeClient {
   }
 
   getConfig(): LocalBridgeConfig {
-    return { ...this.config };
+    return {
+      ...this.config,
+      wsUrl: sanitizeLocalBridgeWsUrl(this.config.wsUrl) || this.config.wsUrl
+    };
+  }
+
+  private isSocketStale(now: number = Date.now()): boolean {
+    if (!this.connected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    return isHeartbeatStale(this.lastDaemonSeenAt, now);
   }
 
   getStatus(): LocalBridgeStatus {
     const snap = this.handlers.getQueueState();
+    const stale = this.isSocketStale();
     return {
       enabled: this.config.enabled,
-      connected: this.connected,
-      wsUrl: this.config.wsUrl,
-      lastError: this.lastError,
+      connected: this.connected && !stale,
+      stale,
+      wsUrl: sanitizeLocalBridgeWsUrl(this.config.wsUrl) || this.config.wsUrl,
+      lastError: stale ? '连接心跳超时，正在重连…' : this.lastError,
       activeTaskId: snap.activeTask?.taskId ?? null,
       queueLength: snap.queue.length
     };
@@ -118,10 +141,33 @@ export class LocalBridgeClient {
     if (!this.config.enabled || !this.config.token) {
       return;
     }
-    if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      if (this.isSocketStale()) {
+        this.markStaleAndRetry();
+        return;
+      }
+      return;
+    }
+    if (this.socket && this.socket.readyState === WebSocket.CONNECTING) {
       return;
     }
     this.connect();
+  }
+
+  private markStaleAndRetry(): void {
+    const ws = this.socket;
+    this.socket = null;
+    this.connected = false;
+    this.lastDaemonSeenAt = 0;
+    this.lastError = '连接心跳超时，正在重连…';
+    if (ws) {
+      try {
+        ws.close(4000, 'heartbeat timeout');
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.scheduleRetry();
   }
 
   private async scheduleReconnectAlarm(active: boolean): Promise<void> {
@@ -155,12 +201,8 @@ export class LocalBridgeClient {
       this.socket = null;
     }
 
-    let wsUrl: string;
-    try {
-      const parsed = new URL(this.config.wsUrl);
-      parsed.searchParams.delete('token');
-      wsUrl = parsed.toString();
-    } catch {
+    const wsUrl = sanitizeLocalBridgeWsUrl(this.config.wsUrl);
+    if (!wsUrl || !isLoopbackWsUrl(wsUrl)) {
       this.lastError = '无效的 WebSocket URL';
       return;
     }
@@ -177,6 +219,8 @@ export class LocalBridgeClient {
         this.connected = true;
         this.lastError = null;
         this.reconnectAttempt = 0;
+        this.lastDaemonSeenAt = Date.now();
+        this.lastPingAt = 0;
         const version = chrome.runtime.getManifest?.().version ?? '1.1.0';
         this.send({ type: 'HELLO', extensionVersion: version });
         this.sendStatusReport();
@@ -184,6 +228,7 @@ export class LocalBridgeClient {
 
       ws.addEventListener('message', (event) => {
         if (this.socket !== ws) return;
+        this.lastDaemonSeenAt = Date.now();
         const raw = typeof event.data === 'string' ? event.data : '';
         if (!raw) return;
         void this.handleDaemonMessage(raw);
@@ -198,6 +243,7 @@ export class LocalBridgeClient {
         if (this.socket !== ws) return;
         this.connected = false;
         this.socket = null;
+        this.lastDaemonSeenAt = 0;
         if (ev.code === 4001 || ev.code === 1008) {
           this.lastError = '认证失败：请检查扩展中的 Bridge Token 是否与本地一致';
         } else if (!this.lastError) {
@@ -280,6 +326,7 @@ export class LocalBridgeClient {
         return;
 
       case 'PING':
+        this.lastPingAt = Date.now();
         this.send({ type: 'PONG', ts: msg.ts });
         return;
 
@@ -342,15 +389,25 @@ export class LocalBridgeClient {
     taskId: string,
     finalText: string,
     modelLabel: string | null,
-    attachments?: AttachmentPayload[]
+    attachments?: AttachmentPayload[],
+    attachmentError?: string
   ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) return;
+    const payload: ExtensionToDaemonMessage = {
+      type: 'TASK_DONE',
+      requestId,
+      taskId,
+      finalText,
+      modelLabel
+    };
     if (Array.isArray(attachments) && attachments.length > 0) {
-      this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel, attachments });
-    } else {
-      this.send({ type: 'TASK_DONE', requestId, taskId, finalText, modelLabel });
+      payload.attachments = attachments;
     }
+    if (attachmentError) {
+      payload.attachmentError = attachmentError;
+    }
+    this.send(payload);
     this.sendStatusReport();
   }
 

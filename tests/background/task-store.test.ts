@@ -99,6 +99,26 @@ describe('SessionTaskStore & tab-manager', () => {
     expect(deadCheck.state.lastCompletedTask?.errorCode).toBe('GEMINI_TAB_CLOSED');
   });
 
+  it('persists dispatchedAt marker so recovery can avoid duplicate generation', async () => {
+    const storage = createMemoryStorage();
+    const store = new SessionTaskStore(storage);
+    const { task } = await store.enqueue({
+      sourceTabId: 10,
+      conversationId: 'conv-A',
+      prompt: 'Q1',
+      trigger: 'local_bridge',
+      newChat: true,
+      nowMs: 1000
+    });
+    expect(task.dispatchedAt).toBeUndefined();
+    const marked = await store.markTaskDispatched(task.taskId, 1500);
+    expect(marked?.dispatchedAt).toBe(1500);
+
+    const restarted = new SessionTaskStore(storage);
+    await restarted.load();
+    expect(restarted.getSnapshot().activeTask?.dispatchedAt).toBe(1500);
+  });
+
   it('handles mid-stream tab close or navigation immediately', async () => {
     const storage = createMemoryStorage();
     const store = new SessionTaskStore(storage);

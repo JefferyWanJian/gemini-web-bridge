@@ -1,22 +1,44 @@
 import { AttachmentPayload } from '../../shared/attachments';
 import { BridgeCommand, LIMITS } from '../../shared/types';
 import { GeminiAdapter, GeminiAdapterError } from './adapter';
+import { GeminiTaskOutcome, GeminiTaskTracker } from './task-tracker';
 
 const adapter = new GeminiAdapter(document, () => window.location.href);
+const tracker = new GeminiTaskTracker();
 let activeAbort: AbortController | null = null;
-let activeTaskId: string | null = null;
+
+function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
+  if (outcome.ok) {
+    const cmd: BridgeCommand = {
+      type: 'GEMINI_DONE',
+      payload: {
+        taskId,
+        finalText: outcome.finalText,
+        ...(outcome.attachments.length > 0 ? { attachments: outcome.attachments } : {}),
+        ...(outcome.attachmentError ? { attachmentError: outcome.attachmentError } : {})
+      }
+    };
+    void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+    return;
+  }
+  const cmd: BridgeCommand = {
+    type: 'GEMINI_ERROR',
+    payload: { taskId, code: outcome.code, message: outcome.message }
+  };
+  void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+}
 
 chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendResponse) => {
   if (message.type === 'GET_GEMINI_TASK') {
-    sendResponse({ taskId: activeTaskId });
+    sendResponse({ taskId: tracker.active, ready: true, url: window.location.href });
     return false;
   }
 
   if (message.type === 'ABORT_ON_GEMINI') {
-    if (!activeTaskId || message.payload.taskId === activeTaskId) {
+    if (!tracker.active || message.payload.taskId === tracker.active) {
       activeAbort?.abort();
       activeAbort = null;
-      activeTaskId = null;
+      tracker.clearActive(message.payload.taskId);
     }
     sendResponse({ ok: true });
     return false;
@@ -27,15 +49,34 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
   }
 
   const { taskId, prompt, newChat } = message.payload;
+  const decision = tracker.begin(taskId);
+  if (decision.action === 'duplicate_active') {
+    // The same task is already executing: never abort/restart it.
+    sendResponse({ ok: true, duplicate: true, state: 'active' });
+    return false;
+  }
+  if (decision.action === 'replay') {
+    // Replayed result after reconnect/retry: resend cached outcome instead of
+    // generating the same prompt again.
+    sendOutcome(taskId, decision.outcome);
+    sendResponse({
+      ok: true,
+      duplicate: true,
+      state: decision.outcome.ok ? 'completed' : 'failed'
+    });
+    return false;
+  }
+
+  // Starting a different task cancels the previous one.
   activeAbort?.abort();
   const controller = new AbortController();
   activeAbort = controller;
-  activeTaskId = taskId;
 
   let lastSentAt = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let latestBuffered = '';
   let latestAttachments: AttachmentPayload[] = [];
+  let latestAttachmentError = '';
 
   const flushChunk = () => {
     if (pendingTimer) {
@@ -67,6 +108,9 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       onAttachments: (attachments) => {
         latestAttachments = Array.isArray(attachments) ? attachments : [];
       },
+      onAttachmentError: (message) => {
+        latestAttachmentError = message;
+      },
       onDelta: (text) => {
         latestBuffered = text;
         const elapsed = Date.now() - lastSentAt;
@@ -81,14 +125,14 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       if (pendingTimer) {
         clearTimeout(pendingTimer);
       }
-      const cmd: BridgeCommand = {
-        type: 'GEMINI_DONE',
-        payload:
-          latestAttachments.length > 0
-            ? { taskId, finalText, attachments: latestAttachments }
-            : { taskId, finalText }
+      const outcome: GeminiTaskOutcome = {
+        ok: true,
+        finalText,
+        attachments: latestAttachments,
+        ...(latestAttachmentError ? { attachmentError: latestAttachmentError } : {})
       };
-      void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+      tracker.finish(taskId, outcome);
+      sendOutcome(taskId, outcome);
     })
     .catch((err: unknown) => {
       if (pendingTimer) {
@@ -96,16 +140,13 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       }
       const code = err instanceof GeminiAdapterError ? err.code : 'INTERNAL_ERROR';
       const msg = err instanceof Error ? err.message : String(err);
-      const cmd: BridgeCommand = {
-        type: 'GEMINI_ERROR',
-        payload: { taskId, code, message: msg }
-      };
-      void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+      const outcome: GeminiTaskOutcome = { ok: false, code, message: msg };
+      tracker.finish(taskId, outcome);
+      sendOutcome(taskId, outcome);
     })
     .finally(() => {
-      if (activeTaskId === taskId) {
+      if (activeAbort === controller) {
         activeAbort = null;
-        activeTaskId = null;
       }
     });
 

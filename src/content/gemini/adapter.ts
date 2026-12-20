@@ -23,10 +23,12 @@ export interface SendAndStreamOptions {
   onModelDetected?: (modelLabel: string) => void;
   onDelta: (cleanMarkdown: string) => void;
   onAttachments?: (attachments: AttachmentPayload[]) => void;
+  onAttachmentError?: (message: string) => void;
   attachmentExtraction?: AttachmentExtractionOptions;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
+  pageResponseTimeoutMs?: number;
   humanDelayRange?: [number, number];
 }
 
@@ -159,9 +161,11 @@ export class GeminiAdapter {
       throw new GeminiAdapterError('SELECTOR_FAILED', '发送按钮不可用');
     }
     reliableClick(sendBtn);
+    const submittedAt = Date.now();
 
     const stableMs = opts.completionStableMs ?? LIMITS.COMPLETION_STABLE_MS;
     const throttleMs = opts.throttleMs ?? LIMITS.OBSERVER_THROTTLE_MS;
+    const pageResponseTimeoutMs = opts.pageResponseTimeoutMs ?? LIMITS.PAGE_RESPONSE_TIMEOUT_MS;
 
     return new Promise<string>((resolve, reject) => {
       let lastText = '';
@@ -169,6 +173,7 @@ export class GeminiAdapter {
       let stopAbsentSince: number | null = null;
       let dirty = true;
       let settled = false;
+      let responseStarted = false;
 
       const cleanup = () => {
         settled = true;
@@ -225,6 +230,22 @@ export class GeminiAdapter {
         }
 
         const stopVisible = this.isStopButtonVisible();
+        if (
+          !responseStarted &&
+          (stopVisible || lastText.length > 0 || this.getAssistantMessages().length > baselineMsgCount)
+        ) {
+          responseStarted = true;
+        }
+        if (!responseStarted && now - submittedAt >= pageResponseTimeoutMs) {
+          cleanup();
+          reject(
+            new GeminiAdapterError(
+              'PAGE_UNRESPONSIVE',
+              `Gemini 页面在发送后 ${Math.round(pageResponseTimeoutMs / 1000)}s 内未响应（页面未响应）`
+            )
+          );
+          return;
+        }
         if (stopVisible) {
           stopAbsentSince = null;
           return;
@@ -260,7 +281,16 @@ export class GeminiAdapter {
             responseIndex: msgs.length - 1
           })
             .then((attachments) => finish(attachments))
-            .catch(() => finish([]));
+            .catch((err) => {
+              try {
+                opts.onAttachmentError?.(
+                  `附件提取失败：${err instanceof Error ? err.message : String(err)}`
+                );
+              } catch {
+                // ignore callback failures
+              }
+              finish([]);
+            });
         }
       };
 

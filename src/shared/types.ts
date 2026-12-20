@@ -12,6 +12,7 @@ export const LIMITS = {
   THINKING_TIMEOUT_MS: 600_000,
   ALARM_PERIOD_MINUTES: 0.5, // Chrome 120+ supports 30s minimum period
   COMPLETION_STABLE_MS: 2500,
+  PAGE_RESPONSE_TIMEOUT_MS: 20_000,
   OBSERVER_THROTTLE_MS: 200,
   SNAPSHOT_THROTTLE_MS: 250,
   HUMAN_DELAY_MIN_MS: 1200,
@@ -31,6 +32,8 @@ export type BridgeErrorCode =
   | 'INJECT_VERIFY_FAILED'
   | 'CANCELLED'
   | 'SECRET_DETECTED'
+  | 'PAGE_UNRESPONSIVE'
+  | 'ATTACHMENT_FAILED'
   | 'INTERNAL_ERROR';
 
 export type GeminiAuthState =
@@ -81,9 +84,11 @@ export interface SessionTask {
   createdAt: number;
   startedAt: number | null;
   deadlineAt: number | null;
+  dispatchedAt?: number | null;
   latestChunk: string;
   finalText: string | null;
   attachments?: AttachmentDescriptor[];
+  attachmentError?: string | null;
   errorCode: BridgeErrorCode | null;
   errorMessage: string | null;
 }
@@ -111,6 +116,7 @@ export const DEFAULT_LOCAL_BRIDGE_CONFIG: LocalBridgeConfig = {
 export interface LocalBridgeStatus {
   enabled: boolean;
   connected: boolean;
+  stale?: boolean;
   wsUrl: string;
   lastError: string | null;
   activeTaskId: string | null;
@@ -155,7 +161,12 @@ export type BridgeCommand =
     }
   | {
       type: 'GEMINI_DONE';
-      payload: { taskId: string; finalText: string; attachments?: AttachmentPayload[] };
+      payload: {
+        taskId: string;
+        finalText: string;
+        attachments?: AttachmentPayload[];
+        attachmentError?: string;
+      };
     }
   | {
       type: 'GEMINI_ERROR';

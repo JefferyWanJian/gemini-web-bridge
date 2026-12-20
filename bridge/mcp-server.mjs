@@ -195,22 +195,39 @@ export function createMcpHandler(config, options = {}) {
       }
 
       const attachments = Array.isArray(res.data.attachments) ? res.data.attachments : [];
+      const attachmentError =
+        typeof res.data.attachmentError === 'string' && res.data.attachmentError.trim()
+          ? res.data.attachmentError.trim()
+          : '';
       const content = [
         {
           type: 'text',
           text: res.data.text || ''
         }
       ];
-      if (attachments.length > 0) {
+      if (attachments.length > 0 || attachmentError) {
         content.push({
           type: 'text',
-          text: JSON.stringify({ attachments }, null, 2)
+          text: JSON.stringify(
+            {
+              ...(attachments.length > 0 ? { attachments } : {}),
+              ...(attachmentError ? { attachmentError } : {})
+            },
+            null,
+            2
+          )
         });
       }
       return {
         content,
-        ...(attachments.length > 0
-          ? { structuredContent: { text: res.data.text || '', attachments } }
+        ...(attachments.length > 0 || attachmentError
+          ? {
+              structuredContent: {
+                text: res.data.text || '',
+                ...(attachments.length > 0 ? { attachments } : {}),
+                ...(attachmentError ? { attachmentError } : {})
+              }
+            }
           : {})
       };
     }

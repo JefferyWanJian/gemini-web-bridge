@@ -78,7 +78,8 @@ export function buildChatCompletionResponse({
   model,
   content,
   created = Math.floor(Date.now() / 1000),
-  attachments
+  attachments,
+  attachmentError
 }) {
   const message = {
     role: 'assistant',
@@ -108,6 +109,10 @@ export function buildChatCompletionResponse({
     message.attachments = attachments;
     response.attachments = attachments;
   }
+  if (typeof attachmentError === 'string' && attachmentError.trim()) {
+    message.attachmentError = attachmentError;
+    response.attachmentError = attachmentError;
+  }
   return response;
 }
 
@@ -117,7 +122,8 @@ export function buildChatCompletionChunk({
   delta,
   finishReason = null,
   created = Math.floor(Date.now() / 1000),
-  attachments
+  attachments,
+  attachmentError
 }) {
   const chunk = {
     id,
@@ -134,6 +140,9 @@ export function buildChatCompletionChunk({
   };
   if (Array.isArray(attachments) && attachments.length > 0) {
     chunk.attachments = attachments;
+  }
+  if (typeof attachmentError === 'string' && attachmentError.trim()) {
+    chunk.attachmentError = attachmentError;
   }
   return chunk;
 }

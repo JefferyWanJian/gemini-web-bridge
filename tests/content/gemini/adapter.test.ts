@@ -152,6 +152,96 @@ describe('Gemini adapter, injector & clean markdown extractor', () => {
     await assertion;
   });
 
+  it('reports attachment extraction failures while still resolving the text reply', async () => {
+    const fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-type' ? 'image/png' : null) },
+      body: {
+        getReader: () => {
+          throw new Error('stream read failed');
+        }
+      }
+    });
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const onAttachments = vi.fn();
+    const onAttachmentError = vi.fn();
+    const promise = adapter.sendAndStream('附件失败测试', {
+      newChat: false,
+      onDelta: () => undefined,
+      onAttachments,
+      onAttachmentError,
+      attachmentExtraction: { fetchImpl: fetchImpl as never, clickWaitMs: 0 },
+      signal: new AbortController().signal,
+      completionStableMs: 2500,
+      throttleMs: 100,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '正文仍然返回';
+    const img = doc.createElement('img');
+    img.setAttribute('src', 'blob:https://gemini.example/attachment');
+    img.setAttribute('data-filename', 'broken.png');
+    content.appendChild(img);
+    modelResp.appendChild(content);
+    scroller.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.appendChild(actions);
+
+    await vi.advanceTimersByTimeAsync(2700);
+    expect(await promise).toBe('正文仍然返回');
+    expect(onAttachments).toHaveBeenCalledWith([]);
+    expect(onAttachmentError).toHaveBeenCalledTimes(1);
+    expect(String(onAttachmentError.mock.calls[0]?.[0])).toContain('附件提取失败');
+  });
+
+  it('reports PAGE_UNRESPONSIVE when Gemini ignores a submitted prompt', async () => {
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const promise = adapter.sendAndStream('页面无响应测试', {
+      newChat: false,
+      onDelta: () => undefined,
+      signal: new AbortController().signal,
+      throttleMs: 50,
+      pageResponseTimeoutMs: 200,
+      humanDelayRange: [10, 10]
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const assertion = expect(promise).rejects.toMatchObject({
+      code: 'PAGE_UNRESPONSIVE'
+    } satisfies Partial<GeminiAdapterError>);
+    await vi.advanceTimersByTimeAsync(400);
+    await assertion;
+  });
+
   it('emits attachments extracted from the new assistant response only', async () => {
     const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     const fetched: string[] = [];
