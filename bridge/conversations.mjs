@@ -71,7 +71,7 @@ export function conversationStore(options) {
       if (!map || !Object.hasOwn(map, route.name)) fail('CONVERSATION_UNMAPPED', 404);
       return target(map[route.name], route.account);
     }
-    if (!memory && existsSync(file)) state = read(file);
+    if (!memory) state = existsSync(file) ? read(file) : undefined;
     if (state !== undefined) {
       if (state?.pending) fail('CONVERSATION_PENDING', 409);
       if (!Number.isInteger(state?.accountIndex) || state.accountIndex < 0 || state.accountIndex > 9999 ||

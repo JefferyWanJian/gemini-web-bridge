@@ -11,7 +11,8 @@ import {
 import { ensureGeminiContentReady, isMissingReceiverError } from './content-readiness';
 import { LocalBridgeClient } from './local-bridge';
 import { ensureGeminiTab, isGeminiChatUrl } from './tab-manager';
-import { pageId, type GeminiRoute } from '../shared/conversation';
+import { createNavigationMismatchError, waitForTabComplete } from './navigation';
+import { pageId } from '../shared/conversation';
 import { SessionTaskStore } from './task-store';
 
 const GEMINI_ORIGIN = 'https://gemini.google.com';
@@ -89,41 +90,6 @@ function getReadinessApis() {
     retries: 6,
     retryDelayMs: 200
   };
-}
-
-async function waitForTabComplete(
-  tabId: number,
-  expectedRoute?: GeminiRoute,
-  timeoutMs = 15_000
-): Promise<void> {
-  const current = await chrome.tabs.get(tabId).catch(() => null);
-  const targetReady =
-    current?.status === 'complete' &&
-    !current.pendingUrl &&
-    (!expectedRoute || pageId(current.url ?? '', expectedRoute.accountIndex) === expectedRoute.id);
-  if (targetReady) {
-    return;
-  }
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      reject(
-        Object.assign(new Error('Gemini 标签页加载超时（页面未响应）'), {
-          code: 'PAGE_UNRESPONSIVE'
-        })
-      );
-    }, timeoutMs);
-
-    const listener = (updatedId: number, info: chrome.tabs.TabChangeInfo, tab?: chrome.tabs.Tab) => {
-      if (updatedId !== tabId || info.status !== 'complete' || tab?.pendingUrl) {
-        return;
-      }
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(listener);
-      resolve();
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-  });
 }
 
 async function sendWithRetry(tabId: number, command: BridgeCommand, attempts = 4): Promise<void> {
@@ -206,7 +172,7 @@ async function dispatchToGemini(
     if (task.route) {
       const tab = await chrome.tabs.get(target.tabId);
       if (tab.pendingUrl || pageId(tab.url ?? '', task.route.accountIndex) !== task.route.id) {
-        throw new Error('Gemini navigation did not reach the requested conversation');
+        throw createNavigationMismatchError(task.route, tab, 'post_ready_check');
       }
       // Mark before IPC. Lost acknowledgement must never replay a submission.
       if (!await store.markTaskDispatched(task.taskId)) return;
@@ -228,8 +194,13 @@ async function dispatchToGemini(
       failureCode === 'PAGE_UNRESPONSIVE'
         ? `Gemini 页面未响应：${message}`
         : `无法连接 Gemini 标签页：${message}`;
+    const diagnostics =
+      err && typeof err === 'object' && 'diagnostics' in err &&
+      err.diagnostics && typeof err.diagnostics === 'object'
+        ? (err.diagnostics as Record<string, unknown>)
+        : undefined;
     const res = await store.failTask(task.taskId, failureCode, errMsg);
-    localBridge.notifyError(task.taskId, failureCode, errMsg);
+    localBridge.notifyError(task.taskId, failureCode, errMsg, diagnostics);
     if (res.nextToRun) {
       await dispatchToGemini(res.nextToRun);
     }

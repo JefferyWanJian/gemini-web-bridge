@@ -37,3 +37,53 @@ it('reserves across crashes, binds before DONE and resolves three mappings witho
     rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+it('clears cached default state when muse-default.json is deleted and preserves memory/pending/corrupt guards', () => {
+  const configDir = mkdtempSync(join(tmpdir(), 'fixed-cache-'));
+  try {
+    const defaultFile = join(configDir, 'muse-default.json');
+    const store = conversationStore({ configDir });
+
+    const first = store.resolve(parseRoute({}), 'owner-1');
+    expect(first.id).toBeNull();
+    expect(first.owner).toBe('owner-1');
+    const firstId = '0123456789abcdef';
+    store.observe(first, firstId);
+    expect(store.resolve(parseRoute({}), 'hit').id).toBe(firstId);
+
+    // Delete file externally without recreating store: cache must clear and re-enter cold start.
+    rmSync(defaultFile);
+    expect(() => store.resolve(parseRoute({ model: 'helium' }), 'model-after-delete')).toThrow(
+      'MODEL_REQUIRES_CONVERSATION'
+    );
+    const second = store.resolve(parseRoute({}), 'owner-2');
+    expect(second.id).toBeNull();
+    expect(second.owner).toBe('owner-2');
+    expect(() => store.resolve(parseRoute({}), 'concurrent')).toThrow('CONVERSATION_PENDING');
+
+    // Deleting the pending file makes observe fail instead of re-creating or overwriting state.
+    rmSync(defaultFile);
+    expect(() => store.observe(second, 'fedcba9876543210')).toThrow('CONVERSATION_CONFIG_ERROR');
+
+    // Re-cold-start and bind a fresh conversation ID.
+    const third = store.resolve(parseRoute({}), 'owner-3');
+    expect(third.id).toBeNull();
+    const thirdId = 'fedcba9876543210';
+    store.observe(third, thirdId);
+    expect(store.resolve(parseRoute({}), 'hit-new').id).toBe(thirdId);
+
+    // Corrupted file still fails with CONVERSATION_CONFIG_ERROR.
+    writeFileSync(defaultFile, '{bad-json');
+    expect(() => store.resolve(parseRoute({}), 'corrupt')).toThrow('CONVERSATION_CONFIG_ERROR');
+
+    // Memory mode ignores disk and retains bound state.
+    const memStore = conversationStore({ ephemeral: true });
+    const memFirst = memStore.resolve(parseRoute({}), 'mem-1');
+    expect(memFirst.id).toBeNull();
+    expect(() => memStore.resolve(parseRoute({}), 'mem-2')).toThrow('CONVERSATION_PENDING');
+    memStore.observe(memFirst, 'aaaaaaaaaaaaaaaa');
+    expect(memStore.resolve(parseRoute({}), 'mem-hit').id).toBe('aaaaaaaaaaaaaaaa');
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
+  }
+});
