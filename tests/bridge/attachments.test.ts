@@ -803,4 +803,91 @@ describe('Daemon attachments: /bridge/ask, OpenAI, MCP and download channel', ()
     });
     expect(download.status).toBe(404);
   });
+
+  it('validates MP4/WebM/MOV magic bytes, rejects spoofed headers and oversized videos, and serves video/mp4 with Range support', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const wsMod: any = await import('../../bridge/ws-server.mjs');
+    expect(wsMod.MAX_FRAME_BYTES).toBeGreaterThanOrEqual(150 * 1024 * 1024);
+
+    const mp4Bytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypisom', 'ascii'),
+      Buffer.alloc(12)
+    ]);
+    const webmBytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01]);
+    const movFtypBytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x14]),
+      Buffer.from('ftypqt  ', 'ascii'),
+      Buffer.alloc(8)
+    ]);
+    const movMoovBytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x10]),
+      Buffer.from('moov', 'ascii'),
+      Buffer.alloc(8)
+    ]);
+    const spoofedAvifAsMp4 = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypavif', 'ascii'),
+      Buffer.alloc(12)
+    ]);
+    const spoofedExecAsMp4 = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
+
+    const storeDir = makeTempDir();
+    const store = new AttachmentStore({ outputDir: storeDir, maxVideoBytes: 64 });
+    const stored = await store.saveAll([
+      { filename: 'veo.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(mp4Bytes) },
+      { filename: 'veo.webm', mimeType: 'video/webm', kind: 'video', base64: b64(webmBytes) },
+      { filename: 'veo-ftyp.mov', mimeType: 'video/quicktime', kind: 'video', base64: b64(movFtypBytes) },
+      { filename: 'veo-moov.mov', mimeType: 'video/quicktime', kind: 'video', base64: b64(movMoovBytes) },
+      { filename: 'fake-png.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(PNG_BYTES) },
+      { filename: 'fake-avif.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(spoofedAvifAsMp4) },
+      { filename: 'wrong-container.webm', mimeType: 'video/webm', kind: 'video', base64: b64(mp4Bytes) },
+      { filename: 'fake-mov.mov', mimeType: 'video/quicktime', kind: 'video', base64: b64('not-a-mov') },
+      { filename: 'evil.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(spoofedExecAsMp4) },
+      { filename: 'huge.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(Buffer.concat([mp4Bytes, Buffer.alloc(60)])) }
+    ]);
+
+    expect(stored[0]).toMatchObject({ stored: true, kind: 'video', mimeType: 'video/mp4', filename: 'veo.mp4' });
+    expect(stored[1]).toMatchObject({ stored: true, kind: 'video', mimeType: 'video/webm', filename: 'veo.webm' });
+    expect(stored[2]).toMatchObject({ stored: true, kind: 'video', mimeType: 'video/quicktime', filename: 'veo-ftyp.mov' });
+    expect(stored[3]).toMatchObject({ stored: true, kind: 'video', mimeType: 'video/quicktime', filename: 'veo-moov.mov' });
+    expect(stored[4]).toMatchObject({ stored: false, rejected: true, reason: 'type_mismatch' });
+    expect(stored[5]).toMatchObject({ stored: false, rejected: true, reason: 'type_mismatch' });
+    expect(stored[6]).toMatchObject({ stored: false, rejected: true, reason: 'type_mismatch' });
+    expect(stored[7]).toMatchObject({ stored: false, rejected: true, reason: 'type_mismatch' });
+    expect(stored[8]).toMatchObject({ stored: false, rejected: true, reason: 'executable_not_allowed' });
+    expect(stored[9]).toMatchObject({ stored: false, rejected: true, reason: 'video_too_large' });
+
+    const ctx = setup();
+    const token = ctx.token;
+    ctx.setAttachments([
+      { filename: 'clip.mp4', mimeType: 'video/mp4', kind: 'video', base64: b64(mp4Bytes) }
+    ]);
+    const ask = await ctx.invoke('/bridge/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ prompt: 'Generate a video', new_chat: true })
+    });
+    const json = (await ask.json()) as { attachments: Array<Record<string, unknown>> };
+    expect(json.attachments[0]).toMatchObject({ stored: true, kind: 'video', mimeType: 'video/mp4' });
+
+    const downloadPath = String(json.attachments[0]!.downloadPath);
+    const unauth = await ctx.invoke(downloadPath);
+    expect(unauth.status).toBe(401);
+
+    const download = await ctx.invoke(downloadPath, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    expect(download.status).toBe(200);
+    expect(download.headers['content-type']).toBe('video/mp4');
+    expect(download.headers['accept-ranges']).toBe('bytes');
+    expect(download.body.equals(mp4Bytes)).toBe(true);
+
+    const partial = await ctx.invoke(downloadPath, {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=4-7' }
+    });
+    expect(partial.status).toBe(206);
+    expect(partial.headers['content-range']).toBe(`bytes 4-7/${mp4Bytes.length}`);
+    expect(partial.body.toString('ascii')).toBe('ftyp');
+  });
 });

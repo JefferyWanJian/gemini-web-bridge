@@ -376,7 +376,7 @@ describe('Gemini assistant response attachment extractor', () => {
           <message-content>
             <img id="img-403" src="https://user:pass@gemini.google.com/a.png?token=SECRET_TOKEN_XYZ#SECRET_HASH" data-filename="a.png">
             <img id="img-net" src="https://gemini.google.com/net.png?token=SECRET_TOKEN_XYZ" data-filename="net.png">
-            <img id="img-mime" src="https://gemini.google.com/bad-media?token=SECRET_TOKEN_XYZ" data-mime="video/mp4">
+            <img id="img-mime" src="https://gemini.google.com/bad-media?token=SECRET_TOKEN_XYZ" data-mime="audio/x-unknown">
             <img id="img-zero" src="https://gemini.google.com/zero.png?token=SECRET_TOKEN_XYZ" data-filename="zero.png">
             <img id="img-nosrc" data-filename="empty.png">
             <div aria-hidden="true">
@@ -412,7 +412,7 @@ describe('Gemini assistant response attachment extractor', () => {
         return {
           ok: true,
           status: 200,
-          headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+          headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'audio/x-unknown' : null) },
           arrayBuffer: async () => bytes.buffer.slice(0)
         };
       }
@@ -443,6 +443,140 @@ describe('Gemini assistant response attachment extractor', () => {
 
     const serialized = JSON.stringify(result);
     for (const secret of ['SECRET_TOKEN_XYZ', 'SECRET_HASH', 'user:pass', 'token=']) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it('extracts Veo <video><source> and video download buttons while skipping share/mute/play buttons', async () => {
+    const mp4 = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0
+    ]);
+    const doc = parse(`
+      <main>
+        <model-response>
+          <message-content>
+            <p>你的视频已准备就绪！</p>
+            <video controls>
+              <source src="https://gemini.google.com/veo/clip.mp4" type="video/mp4">
+            </video>
+            <button id="btn-dl" aria-label="下载视频">下载视频</button>
+            <button id="btn-share" aria-label="分享视频">分享视频</button>
+            <button id="btn-mute" aria-label="将视频静音">将视频静音</button>
+            <button id="btn-play" aria-label="播放视频">播放视频</button>
+          </message-content>
+        </model-response>
+      </main>
+    `);
+    const shareClicked = vi.fn();
+    const muteClicked = vi.fn();
+    const playClicked = vi.fn();
+    doc.querySelector('#btn-share')!.addEventListener('click', shareClicked);
+    doc.querySelector('#btn-mute')!.addEventListener('click', muteClicked);
+    doc.querySelector('#btn-play')!.addEventListener('click', playClicked);
+
+    const { fetchImpl, mock } = makeFetch({
+      'https://gemini.google.com/veo/clip.mp4': { bytes: mp4, mime: 'video/mp4' }
+    });
+    const { extractAttachmentsDetailed } = await import('../../../src/content/gemini/attachments');
+    const result = await extractAttachmentsDetailed(doc.querySelector('model-response')!, {
+      fetchImpl,
+      clickWaitMs: 0
+    });
+
+    expect(result.attachments).toHaveLength(1);
+    expect(result.attachments[0]).toMatchObject({
+      filename: 'clip.mp4',
+      mimeType: 'video/mp4',
+      kind: 'video',
+      source: 'video',
+      size: mp4.byteLength
+    });
+    expect(result.attachmentError).toBeUndefined();
+    expect(mock).toHaveBeenCalledTimes(1);
+    expect(shareClicked).not.toHaveBeenCalled();
+    expect(muteClicked).not.toHaveBeenCalled();
+    expect(playClicked).not.toHaveBeenCalled();
+  });
+
+  it('rejects oversized videos and tracks sanitized video failure reasons without leaking query tokens', async () => {
+    const mp4 = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 1, 2, 3, 4
+    ]);
+    const doc = parse(`
+      <main>
+        <model-response>
+          <message-content>
+            <video src="https://gemini.google.com/v/big.mp4?token=SECRET_V_1"></video>
+            <video src="https://gemini.google.com/v/deny.mp4?token=SECRET_V_2"></video>
+            <video src="https://gemini.google.com/v/cors.mp4?token=SECRET_V_3"></video>
+            <video src="https://gemini.google.com/v/empty.mp4?token=SECRET_V_4"></video>
+            <video src="https://gemini.google.com/v/bad-mime?token=SECRET_V_5" data-mime="video/x-msvideo"></video>
+            <video></video>
+          </message-content>
+        </model-response>
+      </main>
+    `);
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes('/big.mp4')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-type'
+                ? 'video/mp4'
+                : n.toLowerCase() === 'content-length'
+                  ? '99999'
+                  : null
+          },
+          arrayBuffer: async () => mp4.buffer.slice(0)
+        };
+      }
+      if (url.includes('/deny.mp4')) {
+        return {
+          ok: false,
+          status: 403,
+          headers: { get: () => null },
+          arrayBuffer: async () => new ArrayBuffer(0)
+        };
+      }
+      if (url.includes('/cors.mp4')) {
+        throw new TypeError(`CORS blocked ${url}`);
+      }
+      if (url.includes('/empty.mp4')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+          arrayBuffer: async () => new ArrayBuffer(0)
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'video/x-msvideo' : null) },
+        arrayBuffer: async () => mp4.buffer.slice(0)
+      };
+    }) as unknown as AttachmentFetchFn;
+
+    const { extractAttachmentsDetailed } = await import('../../../src/content/gemini/attachments');
+    const result = await extractAttachmentsDetailed(doc.querySelector('model-response')!, {
+      fetchImpl,
+      maxVideoBytes: 1024,
+      clickWaitMs: 0
+    });
+
+    expect(result.attachments).toEqual([]);
+    const reasons = result.failures.map((f) => f.reason);
+    expect(reasons).toContain('video_too_large');
+    expect(reasons).toContain('video_http_status_403');
+    expect(reasons).toContain('video_cors_or_network');
+    expect(reasons).toContain('video_empty');
+    expect(reasons).toContain('video_disallowed_mime');
+    expect(reasons).toContain('video_no_src');
+    expect(result.attachmentError).toContain('video_too_large');
+    const serialized = JSON.stringify(result);
+    for (const secret of ['SECRET_V_1', 'SECRET_V_2', 'SECRET_V_3', 'SECRET_V_4', 'SECRET_V_5', 'token=']) {
       expect(serialized).not.toContain(secret);
     }
   });

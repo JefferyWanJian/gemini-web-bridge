@@ -6,8 +6,9 @@ import { writeFile } from 'node:fs/promises';
 
 export const ATTACHMENT_LIMITS = {
   maxFileBytes: 20 * 1024 * 1024,
+  maxVideoBytes: 60 * 1024 * 1024,
   maxCount: 10,
-  maxTotalBytes: 40 * 1024 * 1024
+  maxTotalBytes: 100 * 1024 * 1024
 };
 
 export const EXECUTABLE_EXTENSIONS = new Set([
@@ -64,6 +65,12 @@ export const IMAGE_EXTENSIONS = new Set([
   'tif',
   'tiff',
   'svg'
+]);
+
+export const VIDEO_EXTENSIONS = new Set([
+  'mp4',
+  'webm',
+  'mov'
 ]);
 
 export const DOCUMENT_EXTENSIONS = new Set([
@@ -128,6 +135,9 @@ export const EXTENSION_MIME_MAP = {
   tif: 'image/tiff',
   tiff: 'image/tiff',
   svg: 'image/svg+xml',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -173,6 +183,12 @@ export const EXTENSION_MIME_MAP = {
   toml: 'text/plain',
   conf: 'text/plain'
 };
+
+const ALLOWED_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime'
+]);
 
 const ALLOWED_APPLICATION_MIMES = new Set([
   'application/pdf',
@@ -267,6 +283,9 @@ export function extensionForMime(mime) {
     'image/x-icon': 'ico',
     'image/tiff': 'tif',
     'image/svg+xml': 'svg',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
     'application/pdf': 'pdf',
     'application/msword': 'doc',
     'application/vnd.ms-excel': 'xls',
@@ -306,7 +325,12 @@ export function isAllowedExtension(extOrFilename) {
   const ext = raw.includes('.') ? getExtension(raw) : raw.replace(/^\./, '');
   if (!ext) return false;
   if (EXECUTABLE_EXTENSIONS.has(ext)) return false;
-  return IMAGE_EXTENSIONS.has(ext) || DOCUMENT_EXTENSIONS.has(ext) || TEXT_EXTENSIONS.has(ext);
+  return (
+    IMAGE_EXTENSIONS.has(ext) ||
+    VIDEO_EXTENSIONS.has(ext) ||
+    DOCUMENT_EXTENSIONS.has(ext) ||
+    TEXT_EXTENSIONS.has(ext)
+  );
 }
 
 export function isAllowedMime(mime) {
@@ -314,6 +338,7 @@ export function isAllowedMime(mime) {
   if (!normalized) return false;
   if (isExecutableMime(normalized)) return false;
   if (normalized.startsWith('image/')) return true;
+  if (ALLOWED_VIDEO_MIMES.has(normalized)) return true;
   if (normalized.startsWith('text/')) return true;
   return ALLOWED_APPLICATION_MIMES.has(normalized);
 }
@@ -322,6 +347,7 @@ export function attachmentKindFor(filename, mime) {
   const normalized = normalizeMime(mime);
   const ext = getExtension(filename);
   if (normalized.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (ALLOWED_VIDEO_MIMES.has(normalized) || VIDEO_EXTENSIONS.has(ext)) return 'video';
   return 'file';
 }
 
@@ -481,6 +507,64 @@ function detectImageMime(bytes) {
   return '';
 }
 
+const NON_VIDEO_FTYP_BRANDS = new Set([
+  'avif',
+  'avis',
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'mif1',
+  'msf1'
+]);
+
+const QUICKTIME_ATOM_TYPES = new Set(['moov', 'mdat', 'wide', 'free']);
+
+function isPrintableFourCC(str) {
+  return /^[\x20-\x7e]{4}$/.test(str);
+}
+
+function detectVideoMagic(bytes, expectedMime) {
+  // WebM (EBML header: 1A 45 DF A3)
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return expectedMime === 'video/webm' ? 'video/webm' : '';
+  }
+
+  // ISO BMFF / ftyp box (MP4 & QuickTime MOV)
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = bytes.subarray(8, 12).toString('ascii');
+    const brandLower = brand.toLowerCase();
+    if (!isPrintableFourCC(brand) || NON_VIDEO_FTYP_BRANDS.has(brandLower)) {
+      return '';
+    }
+    if (expectedMime === 'video/quicktime') {
+      return 'video/quicktime';
+    }
+    if (expectedMime === 'video/mp4') {
+      return brandLower === 'qt  ' ? 'video/quicktime' : 'video/mp4';
+    }
+    return '';
+  }
+
+  // QuickTime MOV without ftyp box (common atoms: moov, mdat, wide, free)
+  if (expectedMime === 'video/quicktime' && bytes.length >= 8) {
+    const atom = bytes.subarray(4, 8).toString('ascii');
+    if (QUICKTIME_ATOM_TYPES.has(atom)) {
+      return 'video/quicktime';
+    }
+  }
+
+  return '';
+}
+
 function validateMagicAndType(filename, mime, bytes) {
   if (detectExecutableMagic(bytes)) {
     return { ok: false, reason: 'executable_not_allowed' };
@@ -500,6 +584,17 @@ function validateMagicAndType(filename, mime, bytes) {
       return { ok: true, mimeType: 'image/svg+xml' };
     }
     const actual = detectImageMime(bytes);
+    if (!actual) return { ok: false, reason: 'type_mismatch' };
+    return { ok: true, mimeType: actual };
+  }
+
+  const isVideo =
+    ALLOWED_VIDEO_MIMES.has(normalizedMime) || VIDEO_EXTENSIONS.has(ext);
+  if (isVideo) {
+    const expectedMime = ALLOWED_VIDEO_MIMES.has(normalizedMime)
+      ? normalizedMime
+      : mimeForFilename(filename);
+    const actual = detectVideoMagic(bytes, expectedMime);
     if (!actual) return { ok: false, reason: 'type_mismatch' };
     return { ok: true, mimeType: actual };
   }
@@ -562,11 +657,20 @@ function parsePositiveInt(value, fallback) {
 }
 
 export function getAttachmentLimits(options = {}) {
+  const hasExplicitMaxFileBytes =
+    Number.isFinite(options.maxFileBytes) && options.maxFileBytes > 0;
+  const maxFileBytes = hasExplicitMaxFileBytes
+    ? Math.floor(options.maxFileBytes)
+    : parsePositiveInt(process.env.GEMINI_BRIDGE_MAX_ATTACHMENT_BYTES, ATTACHMENT_LIMITS.maxFileBytes);
+  const maxVideoBytes =
+    Number.isFinite(options.maxVideoBytes) && options.maxVideoBytes > 0
+      ? Math.floor(options.maxVideoBytes)
+      : hasExplicitMaxFileBytes
+        ? maxFileBytes
+        : parsePositiveInt(process.env.GEMINI_BRIDGE_MAX_VIDEO_BYTES, ATTACHMENT_LIMITS.maxVideoBytes);
   return {
-    maxFileBytes:
-      Number.isFinite(options.maxFileBytes) && options.maxFileBytes > 0
-        ? Math.floor(options.maxFileBytes)
-        : parsePositiveInt(process.env.GEMINI_BRIDGE_MAX_ATTACHMENT_BYTES, ATTACHMENT_LIMITS.maxFileBytes),
+    maxFileBytes,
+    maxVideoBytes,
     maxCount:
       Number.isFinite(options.maxCount) && options.maxCount > 0
         ? Math.floor(options.maxCount)
@@ -604,6 +708,7 @@ export class AttachmentStore {
     this.rootDir = resolveOutputRoot(options);
     const limits = getAttachmentLimits(options);
     this.maxFileBytes = limits.maxFileBytes;
+    this.maxVideoBytes = limits.maxVideoBytes;
     this.maxCount = limits.maxCount;
     this.maxTotalBytes = limits.maxTotalBytes;
     this.now =
@@ -764,7 +869,9 @@ export class AttachmentStore {
     const sizeNum = Number(raw?.size);
     const sizeDeclared = Number.isFinite(sizeNum) && sizeNum >= 0 ? Math.floor(sizeNum) : 0;
     const kindAllowed =
-      raw?.kind === 'image' || raw?.kind === 'file' || raw?.kind === 'canvas' ? raw.kind : undefined;
+      raw?.kind === 'image' || raw?.kind === 'video' || raw?.kind === 'file' || raw?.kind === 'canvas'
+        ? raw.kind
+        : undefined;
     const source = typeof raw?.source === 'string' ? raw.source.slice(0, 120) : undefined;
     const responseIndex = Number.isInteger(raw?.responseIndex) ? raw.responseIndex : undefined;
     const order = Number.isInteger(raw?.order) ? raw.order : index;
@@ -817,10 +924,13 @@ export class AttachmentStore {
         continue;
       }
 
+      const fileLimit = descriptor.kind === 'video' ? this.maxVideoBytes : this.maxFileBytes;
+      const tooLargeReason = descriptor.kind === 'video' ? 'video_too_large' : 'file_too_large';
+
       if (!input.base64) {
         const reason =
-          input.sizeDeclared > this.maxFileBytes || input.overLimit
-            ? 'file_too_large'
+          input.sizeDeclared > fileLimit || input.overLimit
+            ? tooLargeReason
             : 'missing_content';
         results.push(this._makeRejected(id, descriptor, reason));
         continue;
@@ -834,8 +944,8 @@ export class AttachmentStore {
       const actualSize = buffer.length;
       descriptor.size = actualSize;
 
-      if (actualSize > this.maxFileBytes) {
-        results.push(this._makeRejected(id, descriptor, 'file_too_large'));
+      if (actualSize > fileLimit) {
+        results.push(this._makeRejected(id, descriptor, tooLargeReason));
         continue;
       }
 

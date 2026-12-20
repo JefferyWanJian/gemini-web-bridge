@@ -75,9 +75,32 @@ describe('shared attachment policy & sanitization', () => {
       expect(isAllowedMime(mime)).toBe(true);
     }
     expect(extensionForMime('image/png')).toBe('png');
+    expect(extensionForMime('video/mp4')).toBe('mp4');
+    expect(extensionForMime('video/webm')).toBe('webm');
+    expect(extensionForMime('video/quicktime')).toBe('mov');
     expect(extensionForMime('text/markdown')).toBe('md');
     expect(UTF8('hello')).toBe(utf8ToBase64('hello'));
     expect(ATTACHMENT_LIMITS.MAX_FILE_BYTES).toBe(20 * 1024 * 1024);
+    expect(ATTACHMENT_LIMITS.MAX_VIDEO_BYTES).toBe(60 * 1024 * 1024);
+    expect(ATTACHMENT_LIMITS.MAX_TOTAL_BYTES).toBe(100 * 1024 * 1024);
+  });
+
+  it('allows whitelisted video types with kind=video and rejects unwhitelisted video formats', () => {
+    const allowed: Array<[string, string]> = [
+      ['veo.mp4', 'video/mp4'],
+      ['clip.webm', 'video/webm'],
+      ['movie.mov', 'video/quicktime']
+    ];
+    for (const [name, mime] of allowed) {
+      expect(classifyAttachment(name, mime)).toEqual(
+        expect.objectContaining({ allowed: true, filename: name, mimeType: mime, kind: 'video' })
+      );
+      expect(isAllowedExtension(name)).toBe(true);
+      expect(isAllowedMime(mime)).toBe(true);
+    }
+    expect(classifyAttachment('clip.avi', 'video/x-msvideo').allowed).toBe(false);
+    expect(classifyAttachment('clip.ogv', 'video/ogg').allowed).toBe(false);
+    expect(isAllowedMime('video/x-flv')).toBe(false);
   });
 });
 

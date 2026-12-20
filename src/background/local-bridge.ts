@@ -25,6 +25,7 @@ export interface LocalBridgeHandlers {
     newChat: boolean;
     accountIndex?: number | null;
     preferPopup?: boolean;
+    timeoutMs?: number;
   }) => Promise<{ taskId: string }>;
   onCancelTask: (taskId: string) => Promise<void>;
   getQueueState: () => SessionQueueState;
@@ -350,7 +351,8 @@ export class LocalBridgeClient {
             switchModel: msg.switchModel,
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
-            preferPopup: msg.preferPopup
+            preferPopup: msg.preferPopup,
+            timeoutMs: msg.timeoutMs
           });
           if (!originSocket || originSocket !== this.socket) {
             await this.handlers.onCancelTask(taskId);

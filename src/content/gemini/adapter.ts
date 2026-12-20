@@ -14,6 +14,7 @@ import {
   AttachmentExtractionOptions,
   extractAttachmentsDetailed,
   getAssistantResponseRoots,
+  getVideoWaitState,
   hasPendingMediaInResponse,
   inspectAssistantResponseRoots,
   resolveAssistantResponseRoot
@@ -60,6 +61,7 @@ export interface SendAndStreamOptions {
   attachmentTimeoutMs?: number;
   mediaReadyTimeoutMs?: number;
   mediaReadyPollMs?: number;
+  taskTimeoutMs?: number;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -591,9 +593,24 @@ export class GeminiAdapter {
     root.querySelectorAll('img[src]').forEach((img) => {
       parts.push(`img:${img.getAttribute('src') ?? ''}`);
     });
+    root.querySelectorAll('video').forEach((video) => {
+      const currentSrc =
+        typeof (video as HTMLVideoElement).currentSrc === 'string'
+          ? (video as HTMLVideoElement).currentSrc
+          : '';
+      const src = currentSrc || video.getAttribute('src') || '';
+      const sources = Array.from(video.querySelectorAll('source[src]'))
+        .map((s) => `${s.getAttribute('type') ?? ''}:${s.getAttribute('src') ?? ''}`)
+        .join(',');
+      parts.push(`video:${src}:${sources}`);
+    });
+    const videoState = getVideoWaitState(root);
+    if (videoState !== 'none') {
+      parts.push(`videoState:${videoState}`);
+    }
     root
       .querySelectorAll(
-        'generated-image, canvas-panel, canvas-document, canvas-output, generated-canvas, canvas-editor, [data-canvas-content], a[download]'
+        'generated-image, generated-video, canvas-panel, canvas-document, canvas-output, generated-canvas, canvas-editor, [data-canvas-content], a[download]'
       )
       .forEach((node) => {
         const tag = node.tagName.toLowerCase();
@@ -1129,9 +1146,23 @@ export class GeminiAdapter {
         const actionBarPresent = this.hasEndActionBar(baselineActionCount);
 
         if (stopGoneLongEnough && contentStableLongEnough && actionBarPresent) {
-          cleanup();
           const msgs = this.getAssistantMessages();
           const latest = msgs[msgs.length - 1];
+          const videoState = latest ? getVideoWaitState(resolveAssistantResponseRoot(latest)) : 'none';
+          const videoBudgetMs =
+            typeof opts.taskTimeoutMs === 'number' &&
+            Number.isFinite(opts.taskTimeoutMs) &&
+            opts.taskTimeoutMs > 0
+              ? opts.taskTimeoutMs
+              : LIMITS.STANDARD_TIMEOUT_MS;
+          const videoWaitPending = videoState === 'generating' || videoState === 'ready_pending';
+          if (videoWaitPending && now - submittedAt < videoBudgetMs) {
+            // Keep waiting within the task timeout budget for async Veo video
+            // rendering instead of exiting after the 2.5s text-stability window.
+            return;
+          }
+          const skipMediaReadyWait = videoWaitPending;
+          cleanup();
           let attachmentSettled = false;
           const finish = (attachments: AttachmentPayload[]) => {
             try {
@@ -1181,7 +1212,11 @@ export class GeminiAdapter {
           void (async () => {
             let targetRoot = responseRoot;
             try {
-              targetRoot = await this.waitForMediaReadyIfNeeded(responseRoot, opts);
+              if (skipMediaReadyWait) {
+                await this.ensureOverlayClearedForNode(targetRoot, opts.signal);
+              } else {
+                targetRoot = await this.waitForMediaReadyIfNeeded(responseRoot, opts);
+              }
             } catch (err) {
               if (err instanceof GeminiAdapterError && err.code === 'CANCELLED') {
                 reject(err);

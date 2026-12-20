@@ -278,6 +278,7 @@ export function createBridgeDaemon(options = {}) {
   const attachmentStore = new AttachmentStore({
     outputDir: options.outputDir,
     maxFileBytes: options.maxAttachmentBytes,
+    maxVideoBytes: options.maxVideoBytes,
     maxCount: options.maxAttachments,
     maxTotalBytes: options.maxTotalAttachmentBytes,
     now: options.now
@@ -603,7 +604,8 @@ export function createBridgeDaemon(options = {}) {
       targetId: next.binding.id,
       switchModel: next.route.switchModel,
       accountIndex: next.binding.accountIndex,
-      preferPopup: next.preferPopup ?? true
+      preferPopup: next.preferPopup ?? true,
+      timeoutMs: next.timeoutMs
     });
   }
 
@@ -872,12 +874,65 @@ export function createBridgeDaemon(options = {}) {
     }
     const meta = decorateAttachments([resolved.meta])[0] || resolved.meta;
     if (res.writableEnded) return;
-    res.writeHead(200, {
-      'Content-Type': meta.mimeType || 'application/octet-stream',
-      'Content-Length': data.length,
+    const totalLength = data.length;
+    const contentType = meta.mimeType || 'application/octet-stream';
+    const baseHeaders = {
+      'Content-Type': contentType,
       'Content-Disposition': buildContentDisposition(meta.filename),
+      'Accept-Ranges': 'bytes',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'private, no-store'
+    };
+    const rangeHeader = typeof req.headers?.range === 'string' ? req.headers.range.trim() : '';
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+      if (!m || (!m[1] && !m[2]) || totalLength === 0) {
+        res.writeHead(416, {
+          ...baseHeaders,
+          'Content-Range': `bytes */${totalLength}`
+        });
+        res.end();
+        return;
+      }
+      let start;
+      let end;
+      if (m[1] === '') {
+        const suffix = Number.parseInt(m[2], 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${totalLength}` });
+          res.end();
+          return;
+        }
+        start = Math.max(0, totalLength - suffix);
+        end = totalLength - 1;
+      } else {
+        start = Number.parseInt(m[1], 10);
+        end = m[2] === '' ? totalLength - 1 : Number.parseInt(m[2], 10);
+      }
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        start >= totalLength ||
+        end < start
+      ) {
+        res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${totalLength}` });
+        res.end();
+        return;
+      }
+      end = Math.min(end, totalLength - 1);
+      const slice = data.subarray(start, end + 1);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${totalLength}`,
+        'Content-Length': slice.length
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200, {
+      ...baseHeaders,
+      'Content-Length': totalLength
     });
     res.end(data);
   }

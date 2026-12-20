@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_FRAME_BYTES = 128 * 1024 * 1024; // 128 MiB safety cap (base64 attachments up to ~40 MiB total)
+export const MAX_FRAME_BYTES = 150 * 1024 * 1024; // 150 MiB safety cap (base64 attachments up to 100 MiB total)
 
 export function computeAcceptKey(secWebSocketKey) {
   return createHash('sha1').update(`${secWebSocketKey}${WS_GUID}`).digest('base64');
@@ -40,6 +40,7 @@ export class SimpleWebSocket extends EventEmitter {
     this.buffer = Buffer.alloc(0);
     this.fragmentOpcode = null;
     this.fragments = [];
+    this.fragmentBytes = 0;
 
     socket.on('data', (chunk) => this.#onData(chunk));
     socket.on('close', () => this.#markClosed(1006, 'socket closed'));
@@ -172,17 +173,27 @@ export class SimpleWebSocket extends EventEmitter {
       } else {
         this.fragmentOpcode = opcode;
         this.fragments = [payload];
+        this.fragmentBytes = payload.length;
       }
       return;
     }
 
     if (opcode === 0x00 && this.fragmentOpcode !== null) {
+      this.fragmentBytes += payload.length;
+      if (this.fragmentBytes > MAX_FRAME_BYTES) {
+        this.fragmentOpcode = null;
+        this.fragments = [];
+        this.fragmentBytes = 0;
+        this.close(1009, 'Message too big');
+        return;
+      }
       this.fragments.push(payload);
       if (fin) {
         const combined = Buffer.concat(this.fragments);
         const op = this.fragmentOpcode;
         this.fragmentOpcode = null;
         this.fragments = [];
+        this.fragmentBytes = 0;
         if (op === 0x01) {
           this.emit('message', combined.toString('utf8'));
         }

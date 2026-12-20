@@ -34,7 +34,8 @@ const localBridge = new LocalBridgeClient({
       prompt: req.prompt,
       trigger: 'local_bridge',
       route: { id: req.targetId, switchModel: req.switchModel, accountIndex: req.accountIndex ?? 0, preferPopup: req.preferPopup },
-      newChat: req.newChat
+      newChat: req.newChat,
+      timeoutMs: req.timeoutMs
     });
     if (shouldDispatchImmediately) {
       void dispatchToGemini(task, {
@@ -166,7 +167,8 @@ async function dispatchToGemini(
         taskId: task.taskId,
         route: task.route,
         prompt: task.prompt,
-        newChat: task.newChat
+        newChat: task.newChat,
+        timeoutMs: task.timeoutMs
       }
     };
     if (task.route) {

@@ -1,9 +1,11 @@
 import {
   ATTACHMENT_LIMITS,
   AttachmentPayload,
+  VIDEO_EXTENSIONS,
   classifyAttachment,
   extensionForMime,
   getExtension,
+  isVideoMime,
   mimeForFilename,
   normalizeMime,
   sanitizeFilename,
@@ -51,10 +53,18 @@ export type AttachmentFailureReason =
   | 'executable_magic'
   | 'click_capture_failed'
   | 'over_total_limit'
-  | 'over_count_limit';
+  | 'over_count_limit'
+  | 'video_fetch_failed'
+  | `video_http_status_${number}`
+  | 'video_cors_or_network'
+  | 'video_disallowed_mime'
+  | 'video_too_large'
+  | 'video_empty'
+  | 'video_no_src'
+  | 'video_fetch_timeout';
 
 export interface AttachmentCandidateFailure {
-  source: 'image' | 'link' | 'button' | 'canvas';
+  source: 'image' | 'video' | 'link' | 'button' | 'canvas';
   reason: AttachmentFailureReason;
   status?: number;
 }
@@ -74,6 +84,7 @@ export interface AssistantRootDiagnostics {
 
 export interface AttachmentExtractionOptions {
   maxFileBytes?: number;
+  maxVideoBytes?: number;
   maxCount?: number;
   maxTotalBytes?: number;
   maxCanvasChars?: number;
@@ -115,8 +126,8 @@ type Candidate =
       url?: string;
       filename?: string;
       mimeHint?: string;
-      kindHint?: 'image' | 'file';
-      sourceType: 'image' | 'link' | 'button';
+      kindHint?: 'image' | 'video' | 'file';
+      sourceType: 'image' | 'video' | 'link' | 'button';
       domState?: 'img_incomplete' | 'zero_dimensions';
       clickTarget?: Element;
     }
@@ -134,8 +145,13 @@ const GENERATED_IMAGE_CONTAINER_SELECTOR =
   'generated-image, [data-test-id*="generated-image" i], .image-generation-placeholder, .generated-image-container';
 const MEDIA_PLACEHOLDER_TEXT_RE =
   /(?:准备就绪|正在生成(?:图片|图像)?|图片.*(?:生成|加载)|已生成(?:图片|图像)|\b(?:generating|generated)\b|\bcreating\s+(?:your\s+|an?\s+)?image\b|\bimage\s+(?:is\s+)?(?:ready|loading)\b)/i;
+const VIDEO_GENERATING_TEXT_RE =
+  /(?:正在生成视频|视频.*(?:正在生成|生成中|可能需要几分钟)|\bgenerating\s+(?:a\s+|your\s+)?video\b|\bcreating\s+(?:a\s+|your\s+)?video\b|\bvideo\b.*\bmay\s+take\s+a\s+few\s+minutes\b)/i;
+const VIDEO_READY_TEXT_RE =
+  /(?:你的视频已准备就绪|视频已准备就绪|视频准备就绪|\byour\s+video\s+is\s+ready\b|\bvideo\s+is\s+ready\b)/i;
+const VIDEO_DOWNLOAD_BUTTON_RE = /(?:下载视频|download\s+video)/i;
 const DOWNLOAD_FILENAME_RE =
-  /([^\s"'<>|/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|txt|text|md|markdown|json|csv|tsv|xml|ya?ml|html?|css|js|mjs|cjs|tsx?|jsx|py|java|c|cc|cpp|h|hpp|cs|go|rs|rb|php|sql|log|ini|toml|conf|png|jpe?g|gif|webp|bmp|avif|ico|tiff?|svg))/i;
+  /([^\s"'<>|/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|txt|text|md|markdown|json|csv|tsv|xml|ya?ml|html?|css|js|mjs|cjs|tsx?|jsx|py|java|c|cc|cpp|h|hpp|cs|go|rs|rb|php|sql|log|ini|toml|conf|png|jpe?g|gif|webp|bmp|avif|ico|tiff?|svg|mp4|webm|mov))/i;
 
 function resolveUrl(raw: string, doc: Document): string {
   const trimmed = raw.trim();
@@ -207,7 +223,61 @@ function readAttr(el: Element, names: string[]): string {
   return '';
 }
 
-function findRelatedUrl(element: Element, root: Element): string | undefined {
+function readVideoElementSource(video: Element): { url: string; mimeHint: string } | null {
+  const doc = video.ownerDocument;
+  const htmlVideo = video as HTMLVideoElement;
+  const currentSrc = typeof htmlVideo.currentSrc === 'string' ? htmlVideo.currentSrc.trim() : '';
+  const attrSrc = (video.getAttribute('src') ?? '').trim();
+  const dataMime = normalizeMime(video.getAttribute('data-mime'));
+
+  const directRaw = currentSrc || attrSrc;
+  if (directRaw && !/^(?:javascript:|#|mailto:)/i.test(directRaw)) {
+    const url = resolveUrl(directRaw, doc);
+    if (url && !/^(?:javascript:|#|mailto:)/i.test(url)) {
+      const dm = /^data:([^;,]+)/i.exec(directRaw)?.[1];
+      return { url, mimeHint: normalizeMime(dataMime || dm || '') };
+    }
+  }
+
+  const sources = Array.from(video.querySelectorAll('source[src]'));
+  const preferred =
+    sources.find((s) => isVideoMime(s.getAttribute('type'))) ?? sources[0];
+  if (preferred) {
+    const srcRaw = (preferred.getAttribute('src') ?? '').trim();
+    if (srcRaw && !/^(?:javascript:|#|mailto:)/i.test(srcRaw)) {
+      const url = resolveUrl(srcRaw, doc);
+      if (url && !/^(?:javascript:|#|mailto:)/i.test(url)) {
+        const sourceMime = normalizeMime(preferred.getAttribute('type'));
+        const dm = /^data:([^;,]+)/i.exec(srcRaw)?.[1];
+        return { url, mimeHint: normalizeMime(sourceMime || dataMime || dm || '') };
+      }
+    }
+  }
+  return null;
+}
+
+function isVideoDownloadButtonElement(btn: Element): boolean {
+  const label = [
+    btn.getAttribute('aria-label'),
+    btn.getAttribute('title'),
+    btn.getAttribute('data-testid'),
+    btn.getAttribute('class'),
+    btn.textContent
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (VIDEO_DOWNLOAD_BUTTON_RE.test(label)) return true;
+  const explicitName =
+    readAttr(btn, ['data-filename', 'download']) || filenameFromLabel(label) || '';
+  const ext = getExtension(explicitName);
+  return Boolean(ext && VIDEO_EXTENSIONS.has(ext));
+}
+
+function findRelatedUrl(
+  element: Element,
+  root: Element,
+  opts: { preferVideo?: boolean } = {}
+): string | undefined {
   const direct = readAttr(element, [
     'data-download-url',
     'data-href',
@@ -226,6 +296,14 @@ function findRelatedUrl(element: Element, root: Element): string | undefined {
   let cursor: Element | null = element.parentElement;
   let depth = 0;
   while (cursor && depth < 4) {
+    if (opts.preferVideo) {
+      const videos = Array.from(cursor.querySelectorAll('video'));
+      for (const video of videos) {
+        if (isInsideUserArea(video) || isInsideChrome(video)) continue;
+        const found = readVideoElementSource(video);
+        if (found?.url) return found.url;
+      }
+    }
     const links = Array.from(cursor.querySelectorAll('a[href], [data-download-url], [data-url]'));
     for (const link of links) {
       if (isInsideUserArea(link)) continue;
@@ -235,13 +313,15 @@ function findRelatedUrl(element: Element, root: Element): string | undefined {
       const url = resolveUrl(href, element.ownerDocument);
       if (url && !/^(?:javascript:|#)/i.test(url)) return url;
     }
-    const images = Array.from(cursor.querySelectorAll('img[src]'));
-    for (const img of images) {
-      if (isInsideChrome(img)) continue;
-      const src = img.getAttribute('src') ?? '';
-      if (!src) continue;
-      const url = resolveUrl(src, element.ownerDocument);
-      if (/^(?:blob:|data:image\/|https?:)/i.test(url)) return url;
+    if (!opts.preferVideo) {
+      const images = Array.from(cursor.querySelectorAll('img[src]'));
+      for (const img of images) {
+        if (isInsideChrome(img)) continue;
+        const src = img.getAttribute('src') ?? '';
+        if (!src) continue;
+        const url = resolveUrl(src, element.ownerDocument);
+        if (/^(?:blob:|data:image\/|https?:)/i.test(url)) return url;
+      }
     }
     if (cursor === root) break;
     cursor = cursor.parentElement;
@@ -273,6 +353,56 @@ function getImageDomState(img: Element): 'ready' | 'img_incomplete' | 'zero_dime
   return 'ready';
 }
 
+export type VideoWaitState = 'none' | 'generating' | 'ready_pending' | 'ready';
+
+export function getVideoWaitState(responseRoot: Element): VideoWaitState {
+  if (!responseRoot || responseRoot.nodeType !== 1) return 'none';
+  if (isInsideUserArea(responseRoot)) return 'none';
+
+  let hasReadyVideo = false;
+  let hasEmptyVideo = false;
+  responseRoot.querySelectorAll('video').forEach((video) => {
+    if (isInsideUserArea(video) || isInsideChrome(video) || isHidden(video)) return;
+    const found = readVideoElementSource(video);
+    if (found?.url) {
+      hasReadyVideo = true;
+    } else {
+      hasEmptyVideo = true;
+    }
+  });
+  if (hasReadyVideo) return 'ready';
+
+  let hasVideoDownloadBtn = false;
+  let hasVideoDownloadBtnWithUrl = false;
+  responseRoot
+    .querySelectorAll('button, [role="button"], download-button, [data-download-url]')
+    .forEach((btn) => {
+      if (isInsideUserArea(btn) || isHidden(btn)) return;
+      if (!isVideoDownloadButtonElement(btn)) return;
+      hasVideoDownloadBtn = true;
+      if (findRelatedUrl(btn, responseRoot, { preferVideo: true })) {
+        hasVideoDownloadBtnWithUrl = true;
+      }
+    });
+  if (hasVideoDownloadBtnWithUrl) return 'ready';
+
+  const text = (responseRoot.textContent ?? '').trim();
+  const isGeneratingText = Boolean(text && VIDEO_GENERATING_TEXT_RE.test(text));
+  const isReadyText = Boolean(text && VIDEO_READY_TEXT_RE.test(text));
+
+  if (hasEmptyVideo) return isGeneratingText ? 'generating' : 'ready_pending';
+  if (isGeneratingText) return 'generating';
+  if (isReadyText) {
+    return hasVideoDownloadBtn ? 'ready' : 'ready_pending';
+  }
+  return 'none';
+}
+
+export function hasPendingVideoInResponse(responseRoot: Element): boolean {
+  const state = getVideoWaitState(responseRoot);
+  return state === 'generating' || state === 'ready_pending';
+}
+
 export function hasPendingMediaInResponse(responseRoot: Element): boolean {
   if (!responseRoot || responseRoot.nodeType !== 1) return false;
   if (isInsideUserArea(responseRoot)) return false;
@@ -298,6 +428,11 @@ export function hasPendingMediaInResponse(responseRoot: Element): boolean {
   });
 
   if (pendingImageCount > 0) return true;
+
+  const videoState = getVideoWaitState(responseRoot);
+  if (videoState === 'generating' || videoState === 'ready_pending') return true;
+  if (videoState === 'ready') return false;
+
   if (readyImageCount > 0) return false;
 
   if (responseRoot.querySelector(GENERATED_IMAGE_CONTAINER_SELECTOR)) {
@@ -309,6 +444,42 @@ export function hasPendingMediaInResponse(responseRoot: Element): boolean {
     return true;
   }
   return false;
+}
+
+function scanVideos(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
+  const out: Candidate[] = [];
+  root.querySelectorAll('video').forEach((video) => {
+    if (isInsideUserArea(video) || isInsideChrome(video)) return;
+    if (isHidden(video)) {
+      if (isHiddenByAriaOnly(video)) {
+        failures.push({ source: 'video', reason: 'hidden_aria' });
+      }
+      return;
+    }
+    const found = readVideoElementSource(video);
+    if (!found?.url) {
+      failures.push({ source: 'video', reason: 'video_no_src' });
+      return;
+    }
+    const explicitName = readAttr(video, ['data-filename', 'download', 'title']);
+    const titleName = explicitName && getExtension(explicitName) ? explicitName : '';
+    const filename =
+      readAttr(video, ['data-filename', 'download']) ||
+      titleName ||
+      urlPathBasename(found.url) ||
+      undefined;
+    const mimeHint = normalizeMime(found.mimeHint || mimeForFilename(filename ?? ''));
+    out.push({
+      type: 'url',
+      element: video,
+      url: found.url,
+      filename,
+      mimeHint,
+      kindHint: 'video',
+      sourceType: 'video'
+    });
+  });
+  return out;
 }
 
 function scanImages(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
@@ -399,14 +570,15 @@ function scanLinks(root: Element, failures: AttachmentCandidateFailure[]): Candi
     // A plain blob/image link without download semantics is still only treated
     // as a file if it carries an allowed extension or an explicit download cue.
     const mimeHint = normalizeMime(a.getAttribute('data-mime') || mimeForFilename(filename ?? ''));
+    const isVideo = isVideoMime(mimeHint) || Boolean(ext && VIDEO_EXTENSIONS.has(ext));
     out.push({
       type: 'url',
       element: a,
       url,
       filename,
       mimeHint,
-      kindHint: 'file',
-      sourceType: 'link'
+      kindHint: isVideo ? 'video' : 'file',
+      sourceType: isVideo ? 'video' : 'link'
     });
   });
   return out;
@@ -439,15 +611,16 @@ function scanButtons(root: Element, failures: AttachmentCandidateFailure[]): Can
     const strongDownload =
       /(?:download|下载|另存为|save\s+as)/i.test(label) || Boolean(extractedName);
     if (!hasDownloadAttr && !strongDownload) return;
+    const isVideoBtn = isVideoDownloadButtonElement(btn);
     if (isHidden(btn)) {
       if (isHiddenByAriaOnly(btn)) {
-        failures.push({ source: 'button', reason: 'hidden_aria' });
+        failures.push({ source: isVideoBtn ? 'video' : 'button', reason: 'hidden_aria' });
       }
       return;
     }
     const filename =
       readAttr(btn, ['data-filename', 'download']) || extractedName || undefined;
-    const url = findRelatedUrl(btn, root);
+    const url = findRelatedUrl(btn, root, { preferVideo: isVideoBtn });
     const mimeHint = normalizeMime(
       btn.getAttribute('data-mime') || mimeForFilename(filename ?? '')
     );
@@ -465,8 +638,8 @@ function scanButtons(root: Element, failures: AttachmentCandidateFailure[]): Can
       url,
       filename,
       mimeHint,
-      kindHint: 'file',
-      sourceType: 'button',
+      kindHint: isVideoBtn ? 'video' : 'file',
+      sourceType: isVideoBtn ? 'video' : 'button',
       clickTarget: url ? undefined : btn
     });
   });
@@ -858,6 +1031,30 @@ function formatSanitizedAttachmentError(
   return `${prefix}（${failures.length} 项失败：${reasons.join(', ')}）`;
 }
 
+function mapVideoFailureReason(reason: AttachmentFailureReason): AttachmentFailureReason {
+  if (reason.startsWith('video_')) return reason;
+  if (reason === 'hidden_aria') return 'hidden_aria';
+  if (reason === 'no_src') return 'video_no_src';
+  if (reason === 'zero_bytes') return 'video_empty';
+  if (reason === 'cors_or_network') return 'video_cors_or_network';
+  if (reason === 'fetch_timeout') return 'video_fetch_timeout';
+  if (reason === 'fetch_error' || reason === 'invalid_data_url' || reason === 'click_capture_failed') {
+    return 'video_fetch_failed';
+  }
+  if (reason.startsWith('http_status_')) {
+    const code = reason.slice('http_status_'.length);
+    return `video_http_status_${Number(code)}` as AttachmentFailureReason;
+  }
+  if (
+    reason === 'disallowed_mime' ||
+    reason === 'disallowed_extension' ||
+    reason === 'executable_magic'
+  ) {
+    return 'video_disallowed_mime';
+  }
+  return reason;
+}
+
 async function extractUrlCandidate(
   candidate: Extract<Candidate, { type: 'url' }>,
   opts: AttachmentExtractionOptions,
@@ -867,15 +1064,17 @@ async function extractUrlCandidate(
   prefetched?: { url: string; resource: FetchedResource }
 ): Promise<ExtractUrlCandidateResult> {
   const source = candidate.sourceType;
+  const isVideoCandidate = candidate.kindHint === 'video' || source === 'video';
   const fail = (
     reason: AttachmentFailureReason,
     status?: number,
     includeDomState = true
   ): ExtractUrlCandidateResult => {
+    const mappedReason = isVideoCandidate ? mapVideoFailureReason(reason) : reason;
     const list: AttachmentCandidateFailure[] = [
-      { source, reason, ...(status !== undefined ? { status } : {}) }
+      { source, reason: mappedReason, ...(status !== undefined ? { status } : {}) }
     ];
-    if (includeDomState && candidate.domState && candidate.domState !== reason) {
+    if (includeDomState && candidate.domState && candidate.domState !== mappedReason) {
       list.push({ source, reason: candidate.domState });
     }
     return { ok: false, failures: list };
@@ -933,7 +1132,9 @@ async function extractUrlCandidate(
   }
   const resolvedMime = headerMime || mimeHint || mimeForFilename(filename);
   if (!filename) {
-    const ext = extensionForMime(resolvedMime) || (candidate.kindHint === 'image' ? 'png' : 'bin');
+    const ext =
+      extensionForMime(resolvedMime) ||
+      (candidate.kindHint === 'image' ? 'png' : candidate.kindHint === 'video' ? 'mp4' : 'bin');
     filename = `gemini-${candidate.kindHint ?? 'file'}-${order + 1}.${ext}`;
   } else if (!getExtension(filename)) {
     const ext = extensionForMime(resolvedMime);
@@ -953,12 +1154,21 @@ async function extractUrlCandidate(
     filename: classification.filename,
     mimeType: classification.mimeType || resolvedMime,
     kind: classification.kind,
-    source: opts.source ?? (candidate.kindHint === 'image' ? 'image' : 'file'),
+    source:
+      opts.source ??
+      (candidate.kindHint === 'image'
+        ? 'image'
+        : candidate.kindHint === 'video' || classification.kind === 'video'
+          ? 'video'
+          : 'file'),
     responseIndex: opts.responseIndex,
     order
   };
 
   if (resource.tooLarge) {
+    if (isVideoCandidate || classification.kind === 'video') {
+      return fail('video_too_large', undefined, false);
+    }
     return {
       ok: true,
       payload: {
@@ -972,6 +1182,9 @@ async function extractUrlCandidate(
   const bytes = resource.bytes;
   if (!bytes || bytes.byteLength === 0) return fail('zero_bytes', undefined, true);
   if (bytes.byteLength > maxFileBytes) {
+    if (isVideoCandidate || classification.kind === 'video') {
+      return fail('video_too_large', undefined, false);
+    }
     return { ok: true, payload: { ...base, size: bytes.byteLength, overLimit: true } };
   }
   if (hasExecutableMagic(bytes)) return fail('executable_magic', undefined, false);
@@ -1083,6 +1296,8 @@ export async function extractAttachmentsDetailed(
   if (isInsideUserArea(responseEl)) return { attachments: [], failures: [] };
 
   const maxFileBytes = opts.maxFileBytes ?? ATTACHMENT_LIMITS.MAX_FILE_BYTES;
+  const maxVideoBytes =
+    opts.maxVideoBytes ?? opts.maxFileBytes ?? ATTACHMENT_LIMITS.MAX_VIDEO_BYTES;
   const maxCount = opts.maxCount ?? ATTACHMENT_LIMITS.MAX_COUNT;
   const maxTotalBytes = opts.maxTotalBytes ?? ATTACHMENT_LIMITS.MAX_TOTAL_BYTES;
   const maxCanvasChars = opts.maxCanvasChars ?? ATTACHMENT_LIMITS.MAX_CANVAS_CHARS;
@@ -1126,6 +1341,7 @@ export async function extractAttachmentsDetailed(
   const candidates: Candidate[] = [
     ...scanCanvas(responseEl),
     ...scanImages(responseEl, scanFailures),
+    ...scanVideos(responseEl, scanFailures),
     ...scanLinks(responseEl, scanFailures),
     ...scanButtons(responseEl, scanFailures)
   ];
@@ -1176,7 +1392,7 @@ export async function extractAttachmentsDetailed(
       candidate,
       opts,
       results.length,
-      maxFileBytes,
+      candidate.kindHint === 'video' ? maxVideoBytes : maxFileBytes,
       fetchImpl
     );
     if (!extracted.ok) {

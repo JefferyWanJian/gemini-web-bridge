@@ -1767,4 +1767,95 @@ describe('inject synchronization, Quill normalization, cleanup & safe diagnostic
     expect(errText).not.toContain('SECRET_HASH');
     expect(errText).not.toContain('user:pass');
   });
+
+  it('waits past 2.5s stability when Veo says video is generating and extracts <video><source> once mounted', async () => {
+    const mp4 = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0
+    ]);
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'video/mp4' : null) },
+      arrayBuffer: async () => mp4.buffer.slice(0)
+    }));
+
+    const doc = new DOMParser().parseFromString(
+      `<main>
+        <infinite-scroller></infinite-scroller>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Send message">Send</button>
+          <button class="stop-button" aria-label="Stop response">Stop</button>
+        </input-area-v2>
+      </main>`,
+      'text/html'
+    );
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    const onAttachments = vi.fn();
+    const onAttachmentError = vi.fn();
+    let settled = false;
+
+    const promise = adapter
+      .sendAndStream('请生成一条视频：一只猫在沙滩奔跑', {
+        newChat: false,
+        onDelta: vi.fn(),
+        onAttachments,
+        onAttachmentError,
+        attachmentExtraction: { fetchImpl: fetchMock as never, clickWaitMs: 0 },
+        signal: new AbortController().signal,
+        completionStableMs: 200,
+        throttleMs: 50,
+        taskTimeoutMs: 60_000,
+        humanDelayRange: [10, 10]
+      })
+      .then((text) => {
+        settled = true;
+        return text;
+      });
+
+    await vi.advanceTimersByTimeAsync(50);
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const modelResp = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = '正在生成视频，这可能需要几分钟时间，请稍后回来查看完成状态。';
+    const actions = doc.createElement('message-actions');
+    const copyBtn = doc.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    actions.appendChild(copyBtn);
+    modelResp.append(content, actions);
+    scroller.appendChild(modelResp);
+    doc.querySelector('.stop-button')?.remove();
+
+    // Well past 2.5s stability and old 9s media timeout: must STILL be waiting!
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(settled).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Ready text appears before <video> mounts: must STILL wait!
+    content.textContent = '你的视频已准备就绪！';
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Now <video><source src="...mp4"> mounts
+    const video = doc.createElement('video');
+    const source = doc.createElement('source');
+    source.setAttribute('src', 'https://gemini.google.com/veo/beach-cat.mp4');
+    source.setAttribute('type', 'video/mp4');
+    video.appendChild(source);
+    content.appendChild(video);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await promise).toBe('你的视频已准备就绪！');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onAttachments).toHaveBeenCalledWith([
+      expect.objectContaining({
+        filename: 'beach-cat.mp4',
+        mimeType: 'video/mp4',
+        kind: 'video',
+        size: mp4.length
+      })
+    ]);
+    expect(onAttachmentError).not.toHaveBeenCalled();
+  });
 });

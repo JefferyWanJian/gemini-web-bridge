@@ -21,6 +21,7 @@ export interface EnqueueInput {
   trigger: 'slash' | 'review' | 'auto' | 'local_bridge';
   route?: import('../shared/conversation').GeminiRoute;
   newChat: boolean;
+  timeoutMs?: number;
   nowMs?: number;
 }
 
@@ -111,6 +112,10 @@ export class SessionTaskStore {
     return this.runExclusive(async () => {
       await this.ensureLoadedUnlocked();
       const nowMs = input.nowMs ?? Date.now();
+      const requestedTimeout =
+        typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+          ? Math.min(Math.max(5_000, Math.floor(input.timeoutMs)), LIMITS.THINKING_TIMEOUT_MS)
+          : LIMITS.STANDARD_TIMEOUT_MS;
       const task: SessionTask = {
         taskId: generateTaskId(nowMs),
         sourceTabId: input.sourceTabId,
@@ -124,7 +129,7 @@ export class SessionTaskStore {
         geminiTabId: null,
         windowMode: null,
         modelLabel: null,
-        timeoutMs: LIMITS.STANDARD_TIMEOUT_MS,
+        timeoutMs: requestedTimeout,
         createdAt: nowMs,
         startedAt: null,
         deadlineAt: null,
@@ -200,7 +205,7 @@ export class SessionTaskStore {
         return null;
       }
       active.modelLabel = modelLabel;
-      active.timeoutMs = resolveTimeoutMs(modelLabel);
+      active.timeoutMs = Math.max(active.timeoutMs, resolveTimeoutMs(modelLabel));
       active.deadlineAt = (active.startedAt ?? nowMs) + active.timeoutMs;
       await this.persistUnlocked();
       return structuredClone(active);

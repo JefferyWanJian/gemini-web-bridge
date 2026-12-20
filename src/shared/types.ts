@@ -16,6 +16,7 @@ export const LIMITS = {
   ATTACHMENT_EXTRACTION_TIMEOUT_MS: 15_000,
   MEDIA_READY_TIMEOUT_MS: 9_000,
   MEDIA_READY_POLL_MS: 350,
+  VIDEO_READY_POLL_MS: 1000,
   OBSERVER_THROTTLE_MS: 200,
   SNAPSHOT_THROTTLE_MS: 250,
   HUMAN_DELAY_MIN_MS: 1200,
@@ -204,6 +205,7 @@ export type BridgeCommand =
         route?: import('./conversation').GeminiRoute;
         prompt: string;
         newChat: boolean;
+        timeoutMs?: number;
       };
     }
   | {

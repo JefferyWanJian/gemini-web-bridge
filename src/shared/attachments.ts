@@ -1,4 +1,4 @@
-export type AttachmentKind = 'image' | 'file' | 'canvas';
+export type AttachmentKind = 'image' | 'video' | 'file' | 'canvas';
 
 export interface AttachmentDescriptor {
   filename: string;
@@ -37,8 +37,9 @@ export interface AttachmentMeta extends AttachmentDescriptor {
 
 export const ATTACHMENT_LIMITS = {
   MAX_FILE_BYTES: 20 * 1024 * 1024,
+  MAX_VIDEO_BYTES: 60 * 1024 * 1024,
   MAX_COUNT: 10,
-  MAX_TOTAL_BYTES: 40 * 1024 * 1024,
+  MAX_TOTAL_BYTES: 100 * 1024 * 1024,
   MAX_CANVAS_CHARS: 2 * 1024 * 1024
 } as const;
 
@@ -96,6 +97,12 @@ export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   'tif',
   'tiff',
   'svg'
+]);
+
+export const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([
+  'mp4',
+  'webm',
+  'mov'
 ]);
 
 export const DOCUMENT_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -160,6 +167,9 @@ export const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = {
   tif: 'image/tiff',
   tiff: 'image/tiff',
   svg: 'image/svg+xml',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -205,6 +215,12 @@ export const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = {
   toml: 'text/plain',
   conf: 'text/plain'
 };
+
+const ALLOWED_VIDEO_MIMES: ReadonlySet<string> = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime'
+]);
 
 const ALLOWED_APPLICATION_MIMES: ReadonlySet<string> = new Set([
   'application/pdf',
@@ -312,6 +328,9 @@ export function extensionForMime(mime: string | null | undefined): string {
     'image/x-icon': 'ico',
     'image/tiff': 'tif',
     'image/svg+xml': 'svg',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
     'application/pdf': 'pdf',
     'application/msword': 'doc',
     'application/vnd.ms-excel': 'xls',
@@ -352,7 +371,10 @@ export function isAllowedExtension(extOrFilename: string): boolean {
   if (!ext) return false;
   if (EXECUTABLE_EXTENSIONS.has(ext)) return false;
   return (
-    IMAGE_EXTENSIONS.has(ext) || DOCUMENT_EXTENSIONS.has(ext) || TEXT_EXTENSIONS.has(ext)
+    IMAGE_EXTENSIONS.has(ext) ||
+    VIDEO_EXTENSIONS.has(ext) ||
+    DOCUMENT_EXTENSIONS.has(ext) ||
+    TEXT_EXTENSIONS.has(ext)
   );
 }
 
@@ -361,14 +383,20 @@ export function isAllowedMime(mime: string | null | undefined): boolean {
   if (!normalized) return false;
   if (isExecutableMime(normalized)) return false;
   if (normalized.startsWith('image/')) return true;
+  if (ALLOWED_VIDEO_MIMES.has(normalized)) return true;
   if (normalized.startsWith('text/')) return true;
   return ALLOWED_APPLICATION_MIMES.has(normalized);
+}
+
+export function isVideoMime(mime: string | null | undefined): boolean {
+  return ALLOWED_VIDEO_MIMES.has(normalizeMime(mime));
 }
 
 export function attachmentKindFor(filename: string, mime: string | null | undefined): AttachmentKind {
   const normalized = normalizeMime(mime);
   const ext = getExtension(filename);
   if (normalized.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (ALLOWED_VIDEO_MIMES.has(normalized) || VIDEO_EXTENSIONS.has(ext)) return 'video';
   return 'file';
 }
 

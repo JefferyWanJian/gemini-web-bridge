@@ -15,6 +15,7 @@ export type DaemonToExtensionMessage =
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
+      timeoutMs?: number;
     }
   | {
       type: 'CANCEL_REQUEST';
