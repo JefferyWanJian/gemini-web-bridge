@@ -79,6 +79,7 @@ export function buildChatCompletionResponse({
   content,
   created = Math.floor(Date.now() / 1000),
   attachments,
+  attachmentStatus,
   attachmentError
 }) {
   const message = {
@@ -109,6 +110,10 @@ export function buildChatCompletionResponse({
     message.attachments = attachments;
     response.attachments = attachments;
   }
+  if (typeof attachmentStatus === 'string' && attachmentStatus.trim()) {
+    message.attachmentStatus = attachmentStatus;
+    response.attachmentStatus = attachmentStatus;
+  }
   if (typeof attachmentError === 'string' && attachmentError.trim()) {
     message.attachmentError = attachmentError;
     response.attachmentError = attachmentError;
@@ -123,6 +128,7 @@ export function buildChatCompletionChunk({
   finishReason = null,
   created = Math.floor(Date.now() / 1000),
   attachments,
+  attachmentStatus,
   attachmentError
 }) {
   const chunk = {
@@ -140,6 +146,9 @@ export function buildChatCompletionChunk({
   };
   if (Array.isArray(attachments) && attachments.length > 0) {
     chunk.attachments = attachments;
+  }
+  if (typeof attachmentStatus === 'string' && attachmentStatus.trim()) {
+    chunk.attachmentStatus = attachmentStatus;
   }
   if (typeof attachmentError === 'string' && attachmentError.trim()) {
     chunk.attachmentError = attachmentError;

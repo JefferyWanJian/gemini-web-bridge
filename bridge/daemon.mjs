@@ -18,25 +18,52 @@ import { upgradeToWebSocket } from './ws-server.mjs';
 const SERVER_VERSION = '1.2.3';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
+const VIDEO_TIMEOUT_MS = 300_000;
 const MAX_TIMEOUT_MS = 600_000;
+const REQUEST_TTL_GRACE_MS = 30_000;
+const LOCK_STALE_WARN_MS = 5_000;
 const DEFAULT_MIN_INTERVAL_MS = 2_500;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 
+const VIDEO_PROMPT_RE =
+  /(?:生成.*(?:视频|动画|短片)|(?:generate|create|make|render)\s+(?:an?\s+|the\s+)?(?:video|clip|animation)|\bveo\b)/i;
+
+export function resolveRequestTimeoutMs({ explicitTimeoutMs, model, prompt } = {}) {
+  if (typeof explicitTimeoutMs === 'number' && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs;
+  }
+  if (typeof model === 'string' && model.toLowerCase().includes('thinking')) {
+    return MAX_TIMEOUT_MS;
+  }
+  if (
+    (typeof model === 'string' && /veo|video/i.test(model)) ||
+    (typeof prompt === 'string' && VIDEO_PROMPT_RE.test(prompt))
+  ) {
+    return VIDEO_TIMEOUT_MS;
+  }
+  return DEFAULT_TIMEOUT_MS;
+}
+
 export const TASK_ERROR_STATUS_MAP = Object.freeze({
   TIMEOUT: 504,
   PAGE_UNRESPONSIVE: 504,
   EXTENSION_NO_ACK: 504,
+  CONVERSATION_SWITCH_TIMEOUT: 504,
   CANCELLED: 499,
   SECRET_DETECTED: 400,
   MODEL_SWITCH_UNSUPPORTED: 422,
   MODEL_SWITCH_FAILED: 502,
   PAGE_BUSY: 409,
+  BRIDGE_BUSY: 503,
   DRAFT_PRESENT: 409,
   AUTH_REQUIRED: 503,
   GEMINI_BLOCKED: 503,
   INPUT_NOT_READY: 503,
+  TAB_SLEEPING: 503,
+  EXTENSION_DISCONNECTED: 503,
+  EXTENSION_STALE: 503,
   GEMINI_ERROR_BANNER: 502,
   GEMINI_RATE_LIMITED: 502,
   CONVERSATION_HISTORY_MISSING: 502,
@@ -46,6 +73,7 @@ export const TASK_ERROR_STATUS_MAP = Object.freeze({
   POST_SUBMIT_VERIFY_FAILED: 502,
   INJECT_VERIFY_FAILED: 502,
   SELECTOR_FAILED: 502,
+  SELECTOR_MISMATCH: 502,
   GEMINI_TAB_CLOSED: 502,
   TAB_NAVIGATED: 502,
   ATTACHMENT_FAILED: 502,
@@ -85,6 +113,18 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'hasDraft',
   'draftMatches',
   'draftCleared',
+  'draftLength',
+  'draftHash',
+  'isBridgeOwned',
+  'bridgeDraftHash',
+  'bridgeDraftTimestamp',
+  'documentVisibilityState',
+  'documentHasFocus',
+  'rawModelResponseCount',
+  'rawDataResponseIdCount',
+  'tabDiscarded',
+  'videoState',
+  'attachmentStatus',
   'promptMatches',
   'promptLength',
   'inputLength',
@@ -313,7 +353,14 @@ export function createBridgeDaemon(options = {}) {
   let activeRequest = null;
   const pendingQueue = [];
   let lastDispatchAt = 0;
+  let lastSettledAt = null;
+  let lastSettledTaskId = null;
   let cooldownTimer = null;
+  const pendingResetWaiters = new Map();
+  const requestTtlGraceMs =
+    typeof options.requestTtlGraceMs === 'number' && options.requestTtlGraceMs >= 0
+      ? options.requestTtlGraceMs
+      : REQUEST_TTL_GRACE_MS;
 
   function clearCooldownTimer() {
     if (cooldownTimer !== null) {
@@ -326,7 +373,13 @@ export function createBridgeDaemon(options = {}) {
     const current = activeRequest;
     if (!current) return;
     activeRequest = null;
+    lastSettledAt = Date.now();
+    lastSettledTaskId = typeof current.taskId === 'string' ? current.taskId : null;
     clearTimeout(current.timer);
+    if (current.ttlTimer) {
+      clearTimeout(current.ttlTimer);
+      current.ttlTimer = null;
+    }
     if (current.acceptTimer) {
       clearTimeout(current.acceptTimer);
       current.acceptTimer = null;
@@ -548,7 +601,12 @@ export function createBridgeDaemon(options = {}) {
     next.acceptTimer = setTimeout(() => {
       if (activeRequest?.requestId === next.requestId && !next.accepted) {
         if (isExtensionHealthy()) {
-          extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
+          extensionWs?.sendJson({
+            type: 'CANCEL_REQUEST',
+            requestId: next.requestId,
+            ...(typeof next.taskId === 'string' ? { taskId: next.taskId } : {}),
+            reason: 'accept_timeout'
+          });
         }
         finishActiveRequest({
           ok: false,
@@ -572,7 +630,12 @@ export function createBridgeDaemon(options = {}) {
     next.timer = setTimeout(() => {
       if (activeRequest?.requestId === next.requestId) {
         if (isExtensionHealthy()) {
-          extensionWs?.sendJson({ type: 'CANCEL_REQUEST', requestId: next.requestId });
+          extensionWs?.sendJson({
+            type: 'CANCEL_REQUEST',
+            requestId: next.requestId,
+            ...(typeof next.taskId === 'string' ? { taskId: next.taskId } : {}),
+            reason: 'timeout'
+          });
         }
         const now = Date.now();
         finishActiveRequest({
@@ -596,6 +659,37 @@ export function createBridgeDaemon(options = {}) {
       }
     }, next.timeoutMs);
 
+    next.expiresAt = lastDispatchAt + next.timeoutMs + requestTtlGraceMs;
+    next.ttlTimer = setTimeout(() => {
+      if (activeRequest?.requestId === next.requestId) {
+        if (extensionWs?.isOpen) {
+          extensionWs.sendJson({
+            type: 'CANCEL_REQUEST',
+            requestId: next.requestId,
+            ...(typeof next.taskId === 'string' ? { taskId: next.taskId } : {}),
+            reason: 'ttl_expired'
+          });
+        }
+        finishActiveRequest({
+          ok: false,
+          error: Object.assign(
+            new Error(`任务锁超过 TTL 自动回收（${next.timeoutMs + requestTtlGraceMs}ms）`),
+            {
+              statusCode: 504,
+              code: 'TIMEOUT',
+              diagnostics: {
+                stage: 'ttl_reclaim',
+                accepted: Boolean(next.accepted),
+                elapsedMs: Date.now() - next.dispatchedAt,
+                extensionHealthy: isExtensionHealthy()
+              }
+            }
+          )
+        });
+      }
+    }, next.timeoutMs + requestTtlGraceMs);
+    next.ttlTimer.unref?.();
+
     extensionWs.sendJson({
       type: 'ASK_GEMINI',
       requestId: next.requestId,
@@ -609,7 +703,15 @@ export function createBridgeDaemon(options = {}) {
     });
   }
 
-  function enqueueGeminiRequest({ prompt, route, timeoutMs = DEFAULT_TIMEOUT_MS, onChunk, onQueued, preferPopup }) {
+  function enqueueGeminiRequest({
+    prompt,
+    route,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    onChunk,
+    onQueued,
+    preferPopup,
+    failIfBusy = false
+  }) {
     const availability = getExtensionAvailabilityError();
     if (availability) {
       if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
@@ -623,6 +725,22 @@ export function createBridgeDaemon(options = {}) {
         Object.assign(new Error(message), {
           statusCode: availability.statusCode,
           code: availability.code
+        })
+      );
+    }
+
+    if (failIfBusy && (activeRequest || pendingQueue.length > 0)) {
+      const status = getLockState();
+      return Promise.reject(
+        Object.assign(new Error('GeminiWebBridge 当前忙，已拒绝排队'), {
+          statusCode: 503,
+          code: 'BRIDGE_BUSY',
+          diagnostics: {
+            stage: 'enqueue',
+            reason: 'bridge_busy',
+            activeRequestId: status.activeRequestId,
+            extensionActiveTaskId: status.extensionQueueState?.activeTaskId ?? null
+          }
         })
       );
     }
@@ -658,7 +776,12 @@ export function createBridgeDaemon(options = {}) {
     }
     if (activeRequest?.requestId === requestId) {
       if (extensionWs?.isOpen) {
-        extensionWs.sendJson({ type: 'CANCEL_REQUEST', requestId });
+        extensionWs.sendJson({
+          type: 'CANCEL_REQUEST',
+          requestId,
+          ...(typeof activeRequest.taskId === 'string' ? { taskId: activeRequest.taskId } : {}),
+          reason: 'client_cancelled'
+        });
       }
       finishActiveRequest({
         ok: false,
@@ -692,7 +815,26 @@ export function createBridgeDaemon(options = {}) {
 
       case 'PONG':
         if (extensionWs) extensionLastPongAt = Date.now();
+        if (msg.activeTaskId !== undefined || msg.queueLength !== undefined) {
+          extensionQueueState = {
+            activeTaskId: msg.activeTaskId ?? null,
+            queueLength: typeof msg.queueLength === 'number' ? msg.queueLength : 0
+          };
+        }
         return;
+
+      case 'RESET_ACK': {
+        extensionQueueState = {
+          activeTaskId: msg.activeTaskId ?? null,
+          queueLength: typeof msg.queueLength === 'number' ? msg.queueLength : 0
+        };
+        const waiter = pendingResetWaiters.get(msg.resetId);
+        if (waiter) {
+          pendingResetWaiters.delete(msg.resetId);
+          waiter(msg);
+        }
+        return;
+      }
 
       case 'TASK_ACCEPTED':
         if (activeRequest && activeRequest.requestId === msg.requestId) {
@@ -744,6 +886,10 @@ export function createBridgeDaemon(options = {}) {
           const modelLabel = msg.modelLabel ?? 'gemini-web';
           const taskId = msg.taskId ?? null;
           const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          const extensionAttachmentStatus =
+            typeof msg.attachmentStatus === 'string' && msg.attachmentStatus.trim()
+              ? msg.attachmentStatus.trim()
+              : undefined;
           const extensionAttachmentError =
             typeof msg.attachmentError === 'string' && msg.attachmentError.trim()
               ? msg.attachmentError.trim()
@@ -758,6 +904,19 @@ export function createBridgeDaemon(options = {}) {
             .then(({ metas, saveError }) => {
               if (activeRequest?.requestId !== msg.requestId) return;
               const attachmentError = extensionAttachmentError || saveError || undefined;
+              const summary = summarizeAttachmentIssues(metas);
+              let attachmentStatus = extensionAttachmentStatus;
+              if (saveError && summary.storedCount === 0) {
+                attachmentStatus = 'extract_failed';
+              } else if (saveError && summary.storedCount > 0) {
+                attachmentStatus = 'partial';
+              } else if (!attachmentStatus) {
+                if (summary.storedCount > 0) {
+                  attachmentStatus = summary.rejectedCount > 0 || attachmentError ? 'partial' : 'ok';
+                } else if (summary.rejectedCount > 0 || attachmentError) {
+                  attachmentStatus = 'extract_failed';
+                }
+              }
               finishActiveRequest({
                 ok: true,
                 conversationId: msg.conversationId,
@@ -765,6 +924,7 @@ export function createBridgeDaemon(options = {}) {
                 modelLabel,
                 taskId,
                 attachments: decorateAttachments(metas),
+                ...(attachmentStatus ? { attachmentStatus } : {}),
                 ...(attachmentError ? { attachmentError } : {})
               });
             });
@@ -794,10 +954,107 @@ export function createBridgeDaemon(options = {}) {
     }
   }
 
+  function getLockState(now = Date.now()) {
+    const extensionLockStale = Boolean(
+      activeRequest === null &&
+      pendingQueue.length === 0 &&
+      extensionQueueState?.activeTaskId !== null &&
+      extensionQueueState?.activeTaskId !== undefined &&
+      (lastSettledAt === null || now - lastSettledAt > LOCK_STALE_WARN_MS)
+    );
+    return {
+      activeRequestId: activeRequest?.requestId ?? null,
+      activeRequestTaskId: typeof activeRequest?.taskId === 'string' ? activeRequest.taskId : null,
+      activeRequestAgeMs:
+        activeRequest?.dispatchedAt ? Math.max(0, now - activeRequest.dispatchedAt) : null,
+      activeRequestExpiresInMs:
+        activeRequest?.expiresAt ? Math.max(0, activeRequest.expiresAt - now) : null,
+      daemonQueueLength: pendingQueue.length,
+      extensionQueueState: { ...extensionQueueState },
+      extensionLockStale,
+      lastSettledTaskId,
+      lastSettledAgeMs: lastSettledAt === null ? null : Math.max(0, now - lastSettledAt)
+    };
+  }
+
+  async function resetBridgeState({ clearQueue = true, reason = 'manual_reset', ackTimeoutMs = 2000 } = {}) {
+    const before = getLockState();
+    const clearedRequestId = activeRequest?.requestId ?? null;
+    const clearedTaskId = typeof activeRequest?.taskId === 'string' ? activeRequest.taskId : null;
+    let clearedQueueCount = 0;
+
+    if (clearQueue && pendingQueue.length > 0) {
+      clearedQueueCount = pendingQueue.length;
+      while (pendingQueue.length > 0) {
+        const removed = pendingQueue.shift();
+        removed.reject(
+          Object.assign(new Error('Request cleared by bridge reset'), {
+            statusCode: 499,
+            code: 'CANCELLED'
+          })
+        );
+      }
+    }
+
+    if (activeRequest) {
+      finishActiveRequest({
+        ok: false,
+        error: Object.assign(new Error('Active request aborted by bridge reset'), {
+          statusCode: 499,
+          code: 'CANCELLED'
+        })
+      });
+    }
+
+    let extensionAcked = false;
+    let extensionReset = null;
+    if (isExtensionTransportOpen()) {
+      const resetId = `rst_${randomUUID().slice(0, 10)}`;
+      const waitPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          pendingResetWaiters.delete(resetId);
+          resolve(null);
+        }, ackTimeoutMs);
+        timer.unref?.();
+        pendingResetWaiters.set(resetId, (ack) => {
+          clearTimeout(timer);
+          resolve(ack);
+        });
+      });
+      extensionWs.sendJson({
+        type: 'RESET_BRIDGE',
+        resetId,
+        clearQueue,
+        reason
+      });
+      const ack = await waitPromise;
+      if (ack) {
+        extensionAcked = true;
+        extensionReset = {
+          clearedTaskId: ack.clearedTaskId ?? null,
+          clearedQueueCount: typeof ack.clearedQueueCount === 'number' ? ack.clearedQueueCount : 0
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      clearedRequestId,
+      clearedTaskId,
+      clearedQueueCount,
+      extensionConnected: isExtensionHealthy(),
+      extensionAcked,
+      extensionReset,
+      before,
+      after: getLockState()
+    };
+  }
+
   function getStatusPayload() {
     const now = Date.now();
     const transportOpen = isExtensionTransportOpen();
     const healthy = isExtensionHealthy(now);
+    const lockState = getLockState(now);
     return {
       ok: true,
       serverVersion: SERVER_VERSION,
@@ -814,9 +1071,11 @@ export function createBridgeDaemon(options = {}) {
       extensionLastError: extensionLastError?.code ?? null,
       heartbeatIntervalMs,
       heartbeatTimeoutMs,
-      activeRequestId: activeRequest?.requestId ?? null,
-      daemonQueueLength: pendingQueue.length,
-      extensionQueueState,
+      activeRequestId: lockState.activeRequestId,
+      daemonQueueLength: lockState.daemonQueueLength,
+      extensionQueueState: lockState.extensionQueueState,
+      extensionLockStale: lockState.extensionLockStale,
+      lockState,
       openaiBaseUrl: `http://${authConfig.host}:${getActualPort()}/v1`,
       wsUrl: `ws://${authConfig.host}:${getActualPort()}/ws`,
       attachmentsDir: attachmentStore.rootDir,
@@ -955,6 +1214,43 @@ export function createBridgeDaemon(options = {}) {
       });
     }
 
+    if (req.method === 'GET' && pathname === '/v1/bridge/status') {
+      const now = Date.now();
+      return sendJson(res, 200, {
+        ok: true,
+        serverVersion: SERVER_VERSION,
+        extensionConnected: isExtensionHealthy(now),
+        extensionHealthy: isExtensionHealthy(now),
+        extensionStale: isExtensionTransportOpen() && !isExtensionHealthy(now),
+        extensionVersion,
+        extensionLastError: extensionLastError?.code ?? null,
+        lockState: getLockState(now)
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/bridge/reset') {
+      try {
+        const body = await readJsonBody(req);
+        const clearQueue = body.clear_queue !== false;
+        const reason =
+          typeof body.reason === 'string' && body.reason.trim()
+            ? body.reason.trim().slice(0, 64)
+            : 'manual_reset';
+        const ackTimeoutMs =
+          typeof body.ack_timeout_ms === 'number' && body.ack_timeout_ms >= 50 && body.ack_timeout_ms <= 5000
+            ? body.ack_timeout_ms
+            : 2000;
+        const result = await resetBridgeState({ clearQueue, reason, ackTimeoutMs });
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, {
+          ok: false,
+          code: err.code || 'INTERNAL_ERROR',
+          error: err.message || String(err)
+        });
+      }
+    }
+
     if (req.method === 'GET' && pathname.startsWith('/attachments/')) {
       return handleAttachmentDownload(req, res, pathname);
     }
@@ -990,11 +1286,19 @@ export function createBridgeDaemon(options = {}) {
             });
           }
         }
+        const timeoutMs = resolveRequestTimeoutMs({
+          explicitTimeoutMs: body.timeout_ms,
+          model: body.model,
+          prompt
+        });
+        const failIfBusy =
+          body.fail_if_busy === true || req.headers?.['x-bridge-no-queue'] === '1';
         const result = await enqueueGeminiRequest({
           prompt,
           route: parseRoute(body),
-          timeoutMs: body.timeout_ms ?? DEFAULT_TIMEOUT_MS,
-          preferPopup: body.prefer_popup ?? true
+          timeoutMs,
+          preferPopup: body.prefer_popup ?? true,
+          failIfBusy
         });
         const responseBody = {
           ok: true,
@@ -1005,6 +1309,9 @@ export function createBridgeDaemon(options = {}) {
         };
         if (Array.isArray(result.attachments) && result.attachments.length > 0) {
           responseBody.attachments = result.attachments;
+        }
+        if (result.attachmentStatus) {
+          responseBody.attachmentStatus = result.attachmentStatus;
         }
         if (result.attachmentError) {
           responseBody.attachmentError = result.attachmentError;
@@ -1049,18 +1356,20 @@ export function createBridgeDaemon(options = {}) {
         const created = Math.floor(Date.now() / 1000);
         const stream = Boolean(body.stream);
         const route = parseRoute(body, scoped ? museTasks[scoped[1]] : undefined);
-        const timeoutMs =
-          typeof body.timeout_ms === 'number'
-            ? body.timeout_ms
-            : model.includes('thinking')
-              ? MAX_TIMEOUT_MS
-              : DEFAULT_TIMEOUT_MS;
+        const timeoutMs = resolveRequestTimeoutMs({
+          explicitTimeoutMs: body.timeout_ms,
+          model,
+          prompt
+        });
+        const failIfBusy =
+          body.fail_if_busy === true || req.headers?.['x-bridge-no-queue'] === '1';
 
         if (!stream) {
           const result = await enqueueGeminiRequest({
             prompt,
             route,
-            timeoutMs
+            timeoutMs,
+            failIfBusy
           });
           return sendJson(res, 200, {
             conversationId: result.conversationId,
@@ -1070,6 +1379,7 @@ export function createBridgeDaemon(options = {}) {
               content: result.finalText,
               created,
               attachments: result.attachments,
+              attachmentStatus: result.attachmentStatus,
               attachmentError: result.attachmentError
             })
           });
@@ -1130,6 +1440,7 @@ export function createBridgeDaemon(options = {}) {
           prompt,
           route,
           timeoutMs,
+          failIfBusy,
           onQueued: (id) => { boundReqId = id; },
           onChunk: (fullChunkText) => {
             if (clientClosed) return;
@@ -1171,6 +1482,9 @@ export function createBridgeDaemon(options = {}) {
             });
             if (Array.isArray(result.attachments) && result.attachments.length > 0) {
               finalChunk.attachments = result.attachments;
+            }
+            if (result.attachmentStatus) {
+              finalChunk.attachmentStatus = result.attachmentStatus;
             }
             if (result.attachmentError) {
               finalChunk.attachmentError = result.attachmentError;
@@ -1246,6 +1560,10 @@ export function createBridgeDaemon(options = {}) {
   const server = http.createServer((req, res) => {
     void handleHttpRequest(req, res);
   });
+  // Ensure Node's default 300s requestTimeout never silently cuts off video/thinking requests.
+  server.requestTimeout = MAX_TIMEOUT_MS + 60_000;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
 
   server.on('upgrade', (req, socket, head) => {
     const urlObj = new URL(req.url || '/', `http://${authConfig.host}`);

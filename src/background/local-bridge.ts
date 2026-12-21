@@ -7,6 +7,7 @@ import {
 } from '../shared/local-bridge-protocol';
 import type { AttachmentPayload } from '../shared/attachments';
 import {
+  AttachmentStatus,
   BridgeErrorCode,
   DEFAULT_LOCAL_BRIDGE_CONFIG,
   LOCAL_BRIDGE_ALARM_NAME,
@@ -28,6 +29,11 @@ export interface LocalBridgeHandlers {
     timeoutMs?: number;
   }) => Promise<{ taskId: string }>;
   onCancelTask: (taskId: string) => Promise<void>;
+  onResetBridge?: (opts: {
+    resetId: string;
+    clearQueue?: boolean;
+    reason?: string;
+  }) => Promise<{ clearedTaskId: string | null; clearedQueueCount: number }>;
   getQueueState: () => SessionQueueState;
 }
 
@@ -310,7 +316,7 @@ export class LocalBridgeClient {
     }
   }
 
-  private sendStatusReport(): void {
+  sendStatusReport(): void {
     const snap = this.handlers.getQueueState();
     this.send({
       type: 'STATUS_REPORT',
@@ -331,10 +337,54 @@ export class LocalBridgeClient {
       case 'HELLO_ACK':
         return;
 
-      case 'PING':
+      case 'PING': {
         this.lastPingAt = Date.now();
-        this.send({ type: 'PONG', ts: msg.ts });
+        const snap = this.handlers.getQueueState();
+        this.send({
+          type: 'PONG',
+          ts: msg.ts,
+          activeTaskId: snap.activeTask?.taskId ?? null,
+          queueLength: snap.queue.length
+        });
         return;
+      }
+
+      case 'GET_STATUS':
+        this.sendStatusReport();
+        return;
+
+      case 'RESET_BRIDGE': {
+        let clearedTaskId: string | null = null;
+        let clearedQueueCount = 0;
+        if (this.handlers.onResetBridge) {
+          const res = await this.handlers.onResetBridge({
+            resetId: msg.resetId,
+            clearQueue: msg.clearQueue,
+            reason: msg.reason
+          });
+          clearedTaskId = res.clearedTaskId;
+          clearedQueueCount = res.clearedQueueCount;
+        } else {
+          const snap = this.handlers.getQueueState();
+          if (snap.activeTask?.taskId) {
+            clearedTaskId = snap.activeTask.taskId;
+            await this.handlers.onCancelTask(snap.activeTask.taskId);
+          }
+        }
+        this.taskToRequest.clear();
+        this.requestToTask.clear();
+        const snap = this.handlers.getQueueState();
+        this.send({
+          type: 'RESET_ACK',
+          resetId: msg.resetId,
+          clearedTaskId,
+          clearedQueueCount,
+          activeTaskId: snap.activeTask?.taskId ?? null,
+          queueLength: snap.queue.length
+        });
+        this.sendStatusReport();
+        return;
+      }
 
       case 'ASK_GEMINI': {
         if (msg.targetId === undefined || msg.newChat !== (msg.targetId === null)) {
@@ -379,11 +429,12 @@ export class LocalBridgeClient {
       }
 
       case 'CANCEL_REQUEST': {
-        const taskId = this.requestToTask.get(msg.requestId);
+        const taskId = this.requestToTask.get(msg.requestId) ?? msg.taskId ?? null;
         if (taskId) {
           await this.handlers.onCancelTask(taskId);
           this.cleanupMapping(taskId);
         }
+        this.sendStatusReport();
         return;
       }
     }
@@ -419,10 +470,14 @@ export class LocalBridgeClient {
     modelLabel: string | null,
     attachments?: AttachmentPayload[],
     attachmentError?: string,
-    conversationId?: string
+    conversationId?: string,
+    attachmentStatus?: AttachmentStatus
   ): void {
     const requestId = this.cleanupMapping(taskId);
-    if (!requestId) return;
+    if (!requestId) {
+      this.sendStatusReport();
+      return;
+    }
     const payload: ExtensionToDaemonMessage = {
       type: 'TASK_DONE',
       conversationId,
@@ -433,6 +488,9 @@ export class LocalBridgeClient {
     };
     if (Array.isArray(attachments) && attachments.length > 0) {
       payload.attachments = attachments;
+    }
+    if (attachmentStatus) {
+      payload.attachmentStatus = attachmentStatus;
     }
     if (attachmentError) {
       payload.attachmentError = attachmentError;
@@ -448,7 +506,10 @@ export class LocalBridgeClient {
     diagnostics?: Record<string, unknown>
   ): void {
     const requestId = this.cleanupMapping(taskId);
-    if (!requestId) return;
+    if (!requestId) {
+      this.sendStatusReport();
+      return;
+    }
     this.send({
       type: 'TASK_ERROR',
       requestId,

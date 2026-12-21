@@ -1,5 +1,5 @@
 import type { AttachmentPayload } from './attachments';
-import { BridgeErrorCode } from './types';
+import { AttachmentStatus, BridgeErrorCode } from './types';
 
 export type DaemonToExtensionMessage =
   | {
@@ -20,6 +20,17 @@ export type DaemonToExtensionMessage =
   | {
       type: 'CANCEL_REQUEST';
       requestId: string;
+      taskId?: string;
+      reason?: string;
+    }
+  | {
+      type: 'RESET_BRIDGE';
+      resetId: string;
+      clearQueue?: boolean;
+      reason?: string;
+    }
+  | {
+      type: 'GET_STATUS';
     }
   | {
       type: 'PING';
@@ -57,6 +68,7 @@ export type ExtensionToDaemonMessage =
       finalText: string;
       modelLabel: string | null;
       attachments?: AttachmentPayload[];
+      attachmentStatus?: AttachmentStatus;
       attachmentError?: string;
     }
   | {
@@ -73,8 +85,18 @@ export type ExtensionToDaemonMessage =
       queueLength: number;
     }
   | {
+      type: 'RESET_ACK';
+      resetId: string;
+      clearedTaskId: string | null;
+      clearedQueueCount: number;
+      activeTaskId: string | null;
+      queueLength: number;
+    }
+  | {
       type: 'PONG';
       ts: number;
+      activeTaskId?: string | null;
+      queueLength?: number;
     };
 
 /**

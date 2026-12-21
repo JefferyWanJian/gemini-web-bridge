@@ -1,5 +1,6 @@
 import type { AttachmentDescriptor } from '../shared/attachments';
 import {
+  AttachmentStatus,
   BridgeErrorCode,
   GeminiWindowMode,
   LIMITS,
@@ -262,7 +263,8 @@ export class SessionTaskStore {
     taskId: string,
     finalText: string,
     attachmentsOrNow?: AttachmentDescriptor[] | number,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    attachmentStatus?: AttachmentStatus
   ): Promise<TransitionResult> {
     return this.runExclusive(async () => {
       await this.ensureLoadedUnlocked();
@@ -277,6 +279,9 @@ export class SessionTaskStore {
       active.latestChunk = finalText;
       if (attachments && attachments.length > 0) {
         active.attachments = attachments;
+      }
+      if (attachmentStatus) {
+        active.attachmentStatus = attachmentStatus;
       }
       this.state.lastCompletedTask = structuredClone(active);
 
@@ -328,8 +333,16 @@ export class SessionTaskStore {
   }
 
   emergencyStop(): Promise<TransitionResult> {
+    return this.forceReset({ clearQueue: true, reason: 'Emergency stop triggered' });
+  }
+
+  forceReset(
+    opts: { clearQueue?: boolean; reason?: string } = {}
+  ): Promise<TransitionResult & { clearedQueueCount: number }> {
     return this.runExclusive(async () => {
       await this.ensureLoadedUnlocked();
+      const clearQueue = opts.clearQueue !== false;
+      const reason = opts.reason || 'Bridge state reset';
       this.state.generationEpoch += 1;
       let abortedTaskId: string | null = null;
       let abortedGeminiTabId: number | null = null;
@@ -339,18 +352,25 @@ export class SessionTaskStore {
         abortedGeminiTabId = this.state.activeTask.geminiTabId;
         this.state.activeTask.status = 'cancelled';
         this.state.activeTask.errorCode = 'CANCELLED';
-        this.state.activeTask.errorMessage = 'Emergency stop triggered';
+        this.state.activeTask.errorMessage = reason;
         this.state.lastCompletedTask = structuredClone(this.state.activeTask);
         this.state.activeTask = null;
       }
 
-      this.state.queue = [];
+      const clearedQueueCount = clearQueue ? this.state.queue.length : 0;
+      let nextToRun: SessionTask | null = null;
+      if (clearQueue) {
+        this.state.queue = [];
+      } else if (this.state.queue.length > 0) {
+        nextToRun = this.promoteNextUnlocked(Date.now());
+      }
       await this.persistUnlocked();
       return {
         state: this.getSnapshot(),
-        nextToRun: null,
+        nextToRun,
         abortedTaskId,
-        abortedGeminiTabId
+        abortedGeminiTabId,
+        clearedQueueCount
       };
     });
   }
@@ -394,7 +414,10 @@ export class SessionTaskStore {
         return { state: this.getSnapshot(), nextToRun: null };
       }
 
-      if (active.deadlineAt !== null && nowMs >= active.deadlineAt) {
+      const effectiveDeadline =
+        active.deadlineAt ??
+        (active.startedAt !== null ? active.startedAt + active.timeoutMs : active.createdAt + active.timeoutMs);
+      if (effectiveDeadline !== null && nowMs >= effectiveDeadline) {
         return this.failTaskUnlocked(
           active.taskId,
           'TIMEOUT',

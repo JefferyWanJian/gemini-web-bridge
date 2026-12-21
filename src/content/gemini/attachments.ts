@@ -92,6 +92,8 @@ export interface AttachmentExtractionOptions {
   source?: string;
   fetchImpl?: AttachmentFetchFn;
   fetchTimeoutMs?: number;
+  videoFetchTimeoutMs?: number;
+  signal?: AbortSignal;
   captureDownloads?: boolean;
   clickWaitMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
@@ -100,6 +102,7 @@ export interface AttachmentExtractionOptions {
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const DEFAULT_VIDEO_FETCH_TIMEOUT_MS = 60_000;
 
 export interface AttachmentGroup {
   responseIndex: number;
@@ -1304,28 +1307,43 @@ export async function extractAttachmentsDetailed(
   const rawFetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as AttachmentFetchFn);
   if (typeof rawFetchImpl !== 'function') return { attachments: [], failures: [] };
   const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const fetchImpl: AttachmentFetchFn = (url, init) =>
+  const videoFetchTimeoutMs = opts.videoFetchTimeoutMs ?? opts.fetchTimeoutMs ?? DEFAULT_VIDEO_FETCH_TIMEOUT_MS;
+  const makeFetchWithTimeout = (timeoutMs: number): AttachmentFetchFn => (url, init) =>
     new Promise((resolve, reject) => {
+      if (opts.signal?.aborted) {
+        reject(Object.assign(new Error('附件抓取已取消'), { name: 'AbortError' }));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(Object.assign(new Error('附件抓取已取消'), { name: 'AbortError' }));
+      };
       const timer = setTimeout(() => {
-        const timeoutErr = Object.assign(new Error(`附件抓取超时（${fetchTimeoutMs}ms）`), {
+        opts.signal?.removeEventListener('abort', onAbort);
+        const timeoutErr = Object.assign(new Error(`附件抓取超时（${timeoutMs}ms）`), {
           name: 'TimeoutError',
           isBridgeFetchTimeout: true
         });
         reject(timeoutErr);
-      }, fetchTimeoutMs);
+      }, timeoutMs);
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
       Promise.resolve()
         .then(() => rawFetchImpl(url, init))
         .then(
           (res) => {
             clearTimeout(timer);
+            opts.signal?.removeEventListener('abort', onAbort);
             resolve(res);
           },
           (err) => {
             clearTimeout(timer);
+            opts.signal?.removeEventListener('abort', onAbort);
             reject(err);
           }
         );
     });
+  const fetchImpl = makeFetchWithTimeout(fetchTimeoutMs);
+  const videoFetchImpl = makeFetchWithTimeout(videoFetchTimeoutMs);
 
   const failures: AttachmentCandidateFailure[] = [];
   const recordFailure = (failure: AttachmentCandidateFailure) => {
@@ -1356,6 +1374,9 @@ export async function extractAttachmentsDetailed(
   let totalPayloadBytes = 0;
 
   for (const candidate of candidates) {
+    if (opts.signal?.aborted) {
+      break;
+    }
     if (results.length >= maxCount) {
       recordFailure({
         source: candidate.type === 'canvas' ? 'canvas' : candidate.sourceType,
@@ -1393,7 +1414,7 @@ export async function extractAttachmentsDetailed(
       opts,
       results.length,
       candidate.kindHint === 'video' ? maxVideoBytes : maxFileBytes,
-      fetchImpl
+      candidate.kindHint === 'video' ? videoFetchImpl : fetchImpl
     );
     if (!extracted.ok) {
       for (const failure of extracted.failures) {

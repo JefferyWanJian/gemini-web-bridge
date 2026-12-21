@@ -28,6 +28,9 @@ const dispatchingGeminiTabs = new Set<number>();
 
 const localBridge = new LocalBridgeClient({
   onAskGemini: async (req) => {
+    const prevActive = store.getSnapshot().activeTask;
+    const reconciled = await store.reconcileState(Date.now(), isTabAlive);
+    notifyLocalBridgeIfTaskFailed(prevActive, reconciled.state.lastCompletedTask);
     const { task, shouldDispatchImmediately } = await store.enqueue({
       sourceTabId: LOCAL_BRIDGE_SOURCE_TAB_ID,
       conversationId: `local:${req.requestId}`,
@@ -42,15 +45,34 @@ const localBridge = new LocalBridgeClient({
         accountIndex: req.accountIndex,
         preferPopup: req.preferPopup ?? true
       });
+    } else if (reconciled.nextToRun) {
+      void dispatchToGemini(reconciled.nextToRun);
     }
     return { taskId: task.taskId };
   },
   onCancelTask: async (taskId) => {
     const res = await store.cancelTask(taskId);
-    await sendAbortToGemini(res.abortedGeminiTabId, res.abortedTaskId);
+    await sendAbortToGemini(res.abortedGeminiTabId, res.abortedTaskId, true);
+    if (res.abortedGeminiTabId !== null && res.abortedGeminiTabId !== undefined) {
+      dispatchingGeminiTabs.delete(res.abortedGeminiTabId);
+    }
     if (res.nextToRun) {
       void dispatchToGemini(res.nextToRun);
     }
+  },
+  onResetBridge: async ({ clearQueue, reason }) => {
+    const res = await store.forceReset({ clearQueue, reason });
+    dispatchingGeminiTabs.clear();
+    await sendAbortToGemini(res.abortedGeminiTabId, res.abortedTaskId, true);
+    if (!res.nextToRun) {
+      await chrome.alarms.clear(WATCHDOG_ALARM_NAME);
+    } else {
+      void dispatchToGemini(res.nextToRun);
+    }
+    return {
+      clearedTaskId: res.abortedTaskId ?? null,
+      clearedQueueCount: res.clearedQueueCount
+    };
   },
   getQueueState: () => store.getSnapshot()
 });
@@ -150,6 +172,13 @@ async function dispatchToGemini(
 
     await store.bindGeminiTab(task.taskId, target.tabId, target.mode);
     await waitForTabComplete(target.tabId, task.route);
+    const preReadyTab = await chrome.tabs.get(target.tabId).catch(() => null);
+    if (preReadyTab?.discarded) {
+      throw Object.assign(
+        new Error('Gemini 标签页已被浏览器休眠/丢弃，请激活标签页后重试'),
+        { code: 'TAB_SLEEPING', diagnostics: { stage: 'wait_ready', tabDiscarded: true } }
+      );
+    }
 
     const readiness = await ensureGeminiContentReady(target.tabId, getReadinessApis());
     if (!readiness.ready) {
@@ -188,14 +217,26 @@ async function dispatchToGemini(
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const failureCode: BridgeErrorCode = task.route ? 'CONVERSATION_NAVIGATION_FAILED' :
-      err && typeof err === 'object' && (err as { code?: unknown }).code === 'PAGE_UNRESPONSIVE'
-        ? 'PAGE_UNRESPONSIVE'
-        : 'INTERNAL_ERROR';
+    const errCode =
+      err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+    const failureCode: BridgeErrorCode =
+      errCode === 'TAB_SLEEPING'
+        ? 'TAB_SLEEPING'
+        : errCode === 'PAGE_UNRESPONSIVE'
+          ? 'PAGE_UNRESPONSIVE'
+          : errCode === 'SELECTOR_MISMATCH'
+            ? 'SELECTOR_MISMATCH'
+            : errCode === 'CONVERSATION_SWITCH_TIMEOUT'
+              ? 'CONVERSATION_SWITCH_TIMEOUT'
+              : task.route
+                ? 'CONVERSATION_NAVIGATION_FAILED'
+                : 'INTERNAL_ERROR';
     const errMsg =
       failureCode === 'PAGE_UNRESPONSIVE'
         ? `Gemini 页面未响应：${message}`
-        : `无法连接 Gemini 标签页：${message}`;
+        : failureCode === 'TAB_SLEEPING'
+          ? message
+          : `无法连接 Gemini 标签页：${message}`;
     const diagnostics =
       err && typeof err === 'object' && 'diagnostics' in err &&
       err.diagnostics && typeof err.diagnostics === 'object'
@@ -215,12 +256,16 @@ async function dispatchToGemini(
 
 async function sendAbortToGemini(
   tabId: number | null | undefined,
-  taskId: string | null | undefined
+  taskId: string | null | undefined,
+  force = false
 ): Promise<void> {
-  if (typeof tabId !== 'number' || !taskId) {
+  if (typeof tabId !== 'number' || (!taskId && !force)) {
     return;
   }
-  const cmd: BridgeCommand = { type: 'ABORT_ON_GEMINI', payload: { taskId } };
+  const cmd: BridgeCommand = {
+    type: 'ABORT_ON_GEMINI',
+    payload: { taskId: taskId ?? '', ...(force ? { force: true } : {}) }
+  };
   await chrome.tabs.sendMessage(tabId, cmd).catch(() => undefined);
 }
 
@@ -296,6 +341,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       const prevActive = store.getSnapshot().activeTask;
       const res = await store.reconcileState(Date.now(), isTabAlive);
       notifyLocalBridgeIfTaskFailed(prevActive, res.state.lastCompletedTask);
+      if (prevActive?.taskId !== res.state.activeTask?.taskId) {
+        localBridge.sendStatusReport();
+      }
       if (res.nextToRun) {
         await dispatchToGemini(res.nextToRun);
       }
@@ -460,6 +508,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           ...(typeof item.responseIndex === 'number' ? { responseIndex: item.responseIndex } : {}),
           ...(typeof item.order === 'number' ? { order: item.order } : {})
         }));
+        const attachmentStatus = message.payload.attachmentStatus;
         const attachmentError =
           typeof message.payload.attachmentError === 'string' && message.payload.attachmentError.trim()
             ? message.payload.attachmentError.trim()
@@ -467,7 +516,9 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
         const res = await store.completeTask(
           message.payload.taskId,
           message.payload.finalText,
-          attachmentDescriptors
+          attachmentDescriptors,
+          Date.now(),
+          attachmentStatus
         );
         localBridge.notifyDone(
           message.payload.taskId,
@@ -475,7 +526,8 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           modelLabel,
           attachments,
           attachmentError,
-          message.payload.conversationId
+          message.payload.conversationId,
+          attachmentStatus
         );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);

@@ -1,5 +1,5 @@
 import { AttachmentPayload } from '../../shared/attachments';
-import { BridgeCommand, LIMITS } from '../../shared/types';
+import { AttachmentStatus, BridgeCommand, LIMITS } from '../../shared/types';
 import { GeminiAdapter, GeminiAdapterError } from './adapter';
 import { GeminiTaskOutcome, GeminiTaskTracker } from './task-tracker';
 
@@ -18,6 +18,7 @@ function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
         conversationId: outcome.conversationId,
         finalText: outcome.finalText,
         ...(outcome.attachments.length > 0 ? { attachments: outcome.attachments } : {}),
+        ...(outcome.attachmentStatus ? { attachmentStatus: outcome.attachmentStatus } : {}),
         ...(outcome.attachmentError ? { attachmentError: outcome.attachmentError } : {})
       }
     };
@@ -38,15 +39,17 @@ function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
 
 chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendResponse) => {
   if (message.type === 'GET_GEMINI_TASK') {
-    sendResponse({ taskId: tracker.active, ready: true, url: window.location.href });
+    const lockState = tracker.getActiveState();
+    sendResponse({ taskId: lockState.activeTaskId, ready: true, url: window.location.href, lockState });
     return false;
   }
 
   if (message.type === 'ABORT_ON_GEMINI') {
-    if (!tracker.active || message.payload.taskId === tracker.active) {
+    const force = message.payload.force === true;
+    if (force || !tracker.active || message.payload.taskId === tracker.active) {
       activeAbort?.abort();
       activeAbort = null;
-      tracker.clearActive(message.payload.taskId);
+      tracker.clearActive(message.payload.taskId, force);
     }
     sendResponse({ ok: true });
     return false;
@@ -62,7 +65,12 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     return false;
   }
   let conversationId: string | undefined;
-  const decision = tracker.begin(taskId);
+  const effectiveTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : LIMITS.STANDARD_TIMEOUT_MS;
+  const taskTtlMs = effectiveTimeoutMs + LIMITS.TASK_TTL_GRACE_MS;
+  const decision = tracker.begin(taskId, taskTtlMs);
   if (decision.action === 'duplicate_active') {
     // The same task is already executing: never abort/restart it.
     sendResponse({ ok: true, duplicate: true, state: 'active' });
@@ -89,7 +97,13 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let latestBuffered = '';
   let latestAttachments: AttachmentPayload[] = [];
+  let latestAttachmentStatus: AttachmentStatus | undefined;
   let latestAttachmentError = '';
+  let ttlTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  }, taskTtlMs);
 
   const flushChunk = () => {
     if (pendingTimer) {
@@ -128,6 +142,9 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       onAttachments: (attachments) => {
         latestAttachments = Array.isArray(attachments) ? attachments : [];
       },
+      onAttachmentStatus: (status) => {
+        latestAttachmentStatus = status;
+      },
       onAttachmentError: (message) => {
         latestAttachmentError = message;
       },
@@ -150,6 +167,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
         conversationId,
         finalText,
         attachments: latestAttachments,
+        ...(latestAttachmentStatus ? { attachmentStatus: latestAttachmentStatus } : {}),
         ...(latestAttachmentError ? { attachmentError: latestAttachmentError } : {})
       };
       tracker.finish(taskId, outcome);
@@ -173,6 +191,15 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       sendOutcome(taskId, outcome);
     })
     .finally(() => {
+      if (ttlTimer) {
+        clearTimeout(ttlTimer);
+        ttlTimer = null;
+      }
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      tracker.clearActive(taskId);
       if (activeAbort === controller) {
         activeAbort = null;
       }

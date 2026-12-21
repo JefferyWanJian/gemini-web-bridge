@@ -8,7 +8,7 @@ import {
   queryAllStrict,
   queryStrict
 } from '../../shared/selectors';
-import { BridgeErrorCode, LIMITS } from '../../shared/types';
+import { AttachmentStatus, BridgeErrorCode, LIMITS } from '../../shared/types';
 import { AttachmentPayload } from '../../shared/attachments';
 import {
   AttachmentExtractionOptions,
@@ -56,6 +56,7 @@ export interface SendAndStreamOptions {
   onModelDetected?: (modelLabel: string) => void;
   onDelta: (cleanMarkdown: string) => void;
   onAttachments?: (attachments: AttachmentPayload[]) => void;
+  onAttachmentStatus?: (status: AttachmentStatus) => void;
   onAttachmentError?: (message: string) => void;
   attachmentExtraction?: AttachmentExtractionOptions;
   attachmentTimeoutMs?: number;
@@ -96,6 +97,24 @@ function sanitizeRuntimeErrorMessage(err: unknown): string {
     .slice(0, 200);
 }
 
+const MEDIA_INTENT_RE =
+  /(?:生成.*(?:视频|图片|图像|动画|短片|插画|海报)|(?:generate|create|make|render)\s+(?:an?\s+|the\s+)?(?:video|clip|animation|image|picture|photo|illustration)|\bveo\b)/i;
+
+function computeDraftFingerprint(text: string): string {
+  const normalized = normalizeComparableText(text);
+  // Dual FNV-1a 32-bit digest -> 16-hex irreversible fingerprint (safe for 409 diagnostics/logs).
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
 export class GeminiAdapter {
   private readonly doc: Document;
   private readonly getUrl: () => string;
@@ -104,6 +123,9 @@ export class GeminiAdapter {
   private lastUnsubmittedInject: {
     routeKey: string;
     normalizedPrompt: string;
+    hash: string;
+    length: number;
+    injectedAt: string;
     element: HTMLElement;
   } | null = null;
 
@@ -142,6 +164,32 @@ export class GeminiAdapter {
     };
   }
 
+  private getDraftMetadata(
+    route: GeminiRoute,
+    rawDraft: string
+  ): Record<string, unknown> {
+    const draftHash = computeDraftFingerprint(rawDraft);
+    const owned = this.lastUnsubmittedInject;
+    const sameRoute = Boolean(owned && owned.routeKey === this.routeKey(route));
+    const isBridgeOwned = Boolean(
+      owned &&
+      sameRoute &&
+      owned.hash === draftHash &&
+      normalizeComparableText(rawDraft) === owned.normalizedPrompt
+    );
+    return {
+      draftLength: rawDraft.length,
+      draftHash,
+      isBridgeOwned,
+      ...(sameRoute && owned
+        ? {
+            bridgeDraftHash: owned.hash,
+            bridgeDraftTimestamp: owned.injectedAt
+          }
+        : {})
+    };
+  }
+
   private buildDraftError(
     route: GeminiRoute,
     stage: string,
@@ -150,9 +198,11 @@ export class GeminiAdapter {
   ): GeminiAdapterError {
     const snap = this.inspectRouteState(route, stage, prompt);
     const matches = snap.draftMatches === true;
+    const draftMeta = this.getDraftMetadata(route, rawDraft);
     return new GeminiAdapterError('DRAFT_PRESENT', 'Gemini 输入框存在残留草稿，已阻止发送', {
       ...snap.diagnostics,
       ...this.buildTextDiagnostics(prompt, rawDraft),
+      ...draftMeta,
       reason: matches ? 'draft_matches_prompt' : 'draft_present'
     });
   }
@@ -281,6 +331,11 @@ export class GeminiAdapter {
     const ariaHiddenAssistantCount = rootDiag.ariaHiddenCount;
     const hasOpenOverlay = rootDiag.hasOpenOverlay;
     const userQueryCount = this.doc.querySelectorAll('user-query').length;
+    const rawModelResponseCount = this.doc.querySelectorAll('model-response').length;
+    const rawDataResponseIdCount = this.doc.querySelectorAll('[data-response-id]').length;
+    const documentVisibilityState = this.doc.visibilityState || 'unknown';
+    const documentHasFocus =
+      typeof this.doc.hasFocus === 'function' ? Boolean(this.doc.hasFocus()) : null;
     const rawDraft = input ? readInputText(input) : null;
     const hasDraft = rawDraft === null ? null : rawDraft.length > 0;
     const draftMatches =
@@ -303,6 +358,10 @@ export class GeminiAdapter {
       ariaHiddenAssistantCount,
       hasOpenOverlay,
       userQueryCount,
+      rawModelResponseCount,
+      rawDataResponseIdCount,
+      documentVisibilityState,
+      ...(documentHasFocus !== null ? { documentHasFocus } : {}),
       ...(hasDraft !== null ? { hasDraft } : {}),
       ...(draftMatches !== null ? { draftMatches } : {})
     };
@@ -484,6 +543,20 @@ export class GeminiAdapter {
       return make('CONVERSATION_MISMATCH', 'unexpected_user_query', '新建对话页面已存在历史提问，已阻止发送');
     }
     if (route.id && snap.assistantMessageCount === 0) {
+      if (snap.diagnostics.documentVisibilityState === 'hidden') {
+        return make(
+          'TAB_SLEEPING',
+          'tab_hidden_or_throttled',
+          'Gemini 标签页处于隐藏或节流状态，历史消息尚未加载完成'
+        );
+      }
+      if (snap.userQueryCount > 0 && snap.rawAssistantMessageCount === 0) {
+        return make(
+          'SELECTOR_MISMATCH',
+          'selector_mismatch_with_user_queries',
+          '目标对话已加载提问节点，但未匹配到任何回复节点（可能存在 DOM 选择器失配或回复未渲染）'
+        );
+      }
       return make(
         'CONVERSATION_HISTORY_MISSING',
         'conversation_history_empty',
@@ -781,9 +854,13 @@ export class GeminiAdapter {
         }
         bridgeInjected = false;
       } else {
+        const normalizedPrompt = normalizeComparableText(prompt);
         this.lastUnsubmittedInject = {
           routeKey: this.routeKey(route),
-          normalizedPrompt: normalizeComparableText(prompt),
+          normalizedPrompt,
+          hash: computeDraftFingerprint(prompt),
+          length: prompt.length,
+          injectedAt: new Date().toISOString(),
           element: inputHit.element
         };
       }
@@ -999,6 +1076,7 @@ export class GeminiAdapter {
     const attachmentTimeoutMs =
       opts.attachmentTimeoutMs ?? LIMITS.ATTACHMENT_EXTRACTION_TIMEOUT_MS;
 
+    const promptIntendsMedia = MEDIA_INTENT_RE.test(prompt);
     return new Promise<string>((resolve, reject) => {
       let lastText = '';
       let lastChangeAt = Date.now();
@@ -1007,6 +1085,8 @@ export class GeminiAdapter {
       let settled = false;
       let responseStarted = false;
       let mediaSignature = '';
+      let sawPendingVideo = false;
+      let sawPendingMedia = false;
 
       const cleanup = () => {
         settled = true;
@@ -1156,6 +1236,10 @@ export class GeminiAdapter {
               ? opts.taskTimeoutMs
               : LIMITS.STANDARD_TIMEOUT_MS;
           const videoWaitPending = videoState === 'generating' || videoState === 'ready_pending';
+          if (videoWaitPending) {
+            sawPendingVideo = true;
+            sawPendingMedia = true;
+          }
           if (videoWaitPending && now - submittedAt < videoBudgetMs) {
             // Keep waiting within the task timeout budget for async Veo video
             // rendering instead of exiting after the 2.5s text-stability window.
@@ -1164,7 +1248,15 @@ export class GeminiAdapter {
           const skipMediaReadyWait = videoWaitPending;
           cleanup();
           let attachmentSettled = false;
-          const finish = (attachments: AttachmentPayload[]) => {
+          const finish = (
+            attachments: AttachmentPayload[],
+            attachmentStatus: AttachmentStatus = attachments.length > 0 ? 'ok' : 'none'
+          ) => {
+            try {
+              opts.onAttachmentStatus?.(attachmentStatus);
+            } catch {
+              // ignore callback failures
+            }
             try {
               opts.onAttachments?.(attachments);
             } catch {
@@ -1204,11 +1296,14 @@ export class GeminiAdapter {
             }
           };
           if (!latest) {
-            finish([]);
+            finish([], promptIntendsMedia ? 'missing' : 'none');
             return;
           }
           const responseRoot = resolveAssistantResponseRoot(latest);
           const responseIndex = msgs.length - 1;
+          if (hasPendingMediaInResponse(responseRoot)) {
+            sawPendingMedia = true;
+          }
           void (async () => {
             let targetRoot = responseRoot;
             try {
@@ -1227,30 +1322,77 @@ export class GeminiAdapter {
               reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
               return;
             }
+            const effectiveAttachmentTimeoutMs =
+              opts.attachmentTimeoutMs ??
+              (sawPendingVideo || videoState !== 'none' || targetRoot.querySelector('video')
+                ? LIMITS.VIDEO_EXTRACTION_TIMEOUT_MS
+                : attachmentTimeoutMs);
+            const onAttachmentAbort = () => {
+              if (attachmentSettled) return;
+              attachmentSettled = true;
+              clearTimeout(attachmentTimer);
+              reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
+            };
             const attachmentTimer = setTimeout(() => {
               if (attachmentSettled) return;
               attachmentSettled = true;
-              reportAttachmentError(`附件提取超时（${attachmentTimeoutMs}ms），已保留文本回复`);
-              finish([]);
-            }, attachmentTimeoutMs);
+              opts.signal.removeEventListener('abort', onAttachmentAbort);
+              reportAttachmentError(`附件提取超时（${effectiveAttachmentTimeoutMs}ms），已保留文本回复`);
+              finish([], 'extract_failed');
+            }, effectiveAttachmentTimeoutMs);
+            opts.signal.addEventListener('abort', onAttachmentAbort, { once: true });
             try {
               const extracted = await extractAttachmentsDetailed(targetRoot, {
                 ...opts.attachmentExtraction,
+                signal: opts.signal,
                 responseIndex
               });
               if (attachmentSettled) return;
               attachmentSettled = true;
               clearTimeout(attachmentTimer);
+              opts.signal.removeEventListener('abort', onAttachmentAbort);
+              if (opts.signal.aborted) {
+                reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
+                return;
+              }
+              const mediaDetected =
+                sawPendingMedia ||
+                sawPendingVideo ||
+                videoState !== 'none' ||
+                mediaSignature.length > 0 ||
+                hasPendingMediaInResponse(targetRoot) ||
+                promptIntendsMedia;
+              let status: AttachmentStatus;
+              if (extracted.attachments.length > 0) {
+                status = extracted.failures.length > 0 || extracted.attachmentError ? 'partial' : 'ok';
+              } else if (videoWaitPending) {
+                status = 'pending';
+              } else if (extracted.failures.length > 0 || extracted.attachmentError) {
+                status = 'extract_failed';
+              } else if (mediaDetected) {
+                status = 'missing';
+              } else {
+                status = 'none';
+              }
               if (extracted.attachmentError) {
                 reportAttachmentError(extracted.attachmentError);
+              } else if (status === 'pending') {
+                reportAttachmentError('媒体仍在生成或未就绪（等待超时），已保留文本回复');
+              } else if (status === 'missing') {
+                reportAttachmentError('检测到媒体生成语境或节点但未提取到附件');
               }
-              finish(extracted.attachments);
+              finish(extracted.attachments, status);
             } catch (err) {
               if (attachmentSettled) return;
               attachmentSettled = true;
               clearTimeout(attachmentTimer);
+              opts.signal.removeEventListener('abort', onAttachmentAbort);
+              if (opts.signal.aborted) {
+                reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
+                return;
+              }
               reportAttachmentError(`附件提取失败：${sanitizeRuntimeErrorMessage(err)}`);
-              finish([]);
+              finish([], 'extract_failed');
             }
           })();
         }

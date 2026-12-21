@@ -35,7 +35,7 @@ const TOOLS = [
         },
         timeout_ms: {
           type: 'number',
-          description: 'Maximum wait time in milliseconds (default: 120000, max: 600000).',
+          description: 'Maximum wait time in milliseconds (default: 120000; video requests default to 300000; max: 600000).',
           default: 120000
         },
         allow_secrets: {
@@ -200,6 +200,10 @@ export function createMcpHandler(config, options = {}) {
       }
 
       const attachments = Array.isArray(res.data.attachments) ? res.data.attachments : [];
+      const attachmentStatus =
+        typeof res.data.attachmentStatus === 'string' && res.data.attachmentStatus.trim()
+          ? res.data.attachmentStatus.trim()
+          : '';
       const attachmentError =
         typeof res.data.attachmentError === 'string' && res.data.attachmentError.trim()
           ? res.data.attachmentError.trim()
@@ -210,13 +214,14 @@ export function createMcpHandler(config, options = {}) {
           text: res.data.text || ''
         }
       ];
-      if (res.data.conversationId || attachments.length > 0 || attachmentError) {
+      if (res.data.conversationId || attachments.length > 0 || attachmentStatus || attachmentError) {
         content.push({
           type: 'text',
           text: JSON.stringify(
             {
               conversationId: res.data.conversationId,
               ...(attachments.length > 0 ? { attachments } : {}),
+              ...(attachmentStatus ? { attachmentStatus } : {}),
               ...(attachmentError ? { attachmentError } : {})
             },
             null,
@@ -226,12 +231,13 @@ export function createMcpHandler(config, options = {}) {
       }
       return {
         content,
-        ...(res.data.conversationId || attachments.length > 0 || attachmentError
+        ...(res.data.conversationId || attachments.length > 0 || attachmentStatus || attachmentError
           ? {
               structuredContent: {
                 conversationId: res.data.conversationId,
                 text: res.data.text || '',
                 ...(attachments.length > 0 ? { attachments } : {}),
+                ...(attachmentStatus ? { attachmentStatus } : {}),
                 ...(attachmentError ? { attachmentError } : {})
               }
             }

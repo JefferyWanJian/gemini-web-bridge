@@ -9,11 +9,15 @@ export const LIMITS = {
   MAX_AUTO_CALLS_PER_HOUR: 10,
   MAX_INJECT_CHARS: 8000,
   STANDARD_TIMEOUT_MS: 90_000,
+  VIDEO_TIMEOUT_MS: 300_000,
   THINKING_TIMEOUT_MS: 600_000,
+  TASK_TTL_GRACE_MS: 30_000,
   ALARM_PERIOD_MINUTES: 0.5, // Chrome 120+ supports 30s minimum period
   COMPLETION_STABLE_MS: 2500,
   PAGE_RESPONSE_TIMEOUT_MS: 20_000,
   ATTACHMENT_EXTRACTION_TIMEOUT_MS: 15_000,
+  VIDEO_FETCH_TIMEOUT_MS: 60_000,
+  VIDEO_EXTRACTION_TIMEOUT_MS: 75_000,
   MEDIA_READY_TIMEOUT_MS: 9_000,
   MEDIA_READY_POLL_MS: 350,
   VIDEO_READY_POLL_MS: 1000,
@@ -25,6 +29,14 @@ export const LIMITS = {
   AUTO_REVOKE_COUNTDOWN_MS: 3000
 } as const;
 
+export type AttachmentStatus =
+  | 'ok'
+  | 'partial'
+  | 'pending'
+  | 'extract_failed'
+  | 'missing'
+  | 'none';
+
 export type BridgeErrorCode =
   | 'MODEL_SWITCH_UNSUPPORTED'
   | 'MODEL_SWITCH_FAILED'
@@ -32,8 +44,12 @@ export type BridgeErrorCode =
   | 'CONVERSATION_MISMATCH'
   | 'CONVERSATION_HISTORY_MISSING'
   | 'CONVERSATION_NAVIGATION_FAILED'
+  | 'CONVERSATION_SWITCH_TIMEOUT'
   | 'INPUT_NOT_READY'
   | 'PAGE_BUSY'
+  | 'BRIDGE_BUSY'
+  | 'TAB_SLEEPING'
+  | 'SELECTOR_MISMATCH'
   | 'DRAFT_PRESENT'
   | 'GEMINI_ERROR_BANNER'
   | 'POST_SUBMIT_VERIFY_FAILED'
@@ -104,6 +120,7 @@ export interface SessionTask {
   latestChunk: string;
   finalText: string | null;
   attachments?: AttachmentDescriptor[];
+  attachmentStatus?: AttachmentStatus;
   attachmentError?: string | null;
   errorCode: BridgeErrorCode | null;
   errorMessage: string | null;
@@ -182,6 +199,7 @@ export type BridgeCommand =
         conversationId?: string;
         finalText: string;
         attachments?: AttachmentPayload[];
+        attachmentStatus?: AttachmentStatus;
         attachmentError?: string;
       };
     }
@@ -210,7 +228,7 @@ export type BridgeCommand =
     }
   | {
       type: 'ABORT_ON_GEMINI';
-      payload: { taskId: string };
+      payload: { taskId: string; force?: boolean };
     }
   | {
       type: 'GET_MY_TAB_ID';
