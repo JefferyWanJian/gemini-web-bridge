@@ -5,7 +5,9 @@ import { LocalBridgeClient } from '../../../src/background/local-bridge';
 import { GeminiAdapter, GeminiAdapterError } from '../../../src/content/gemini/adapter';
 import { readInputText } from '../../../src/content/gemini/human-sim';
 import {
+  findComposerFileInputForFile,
   findUniqueComposerFileInput,
+  injectFilesIntoComposer,
   verifyAndBuildFiles
 } from '../../../src/content/gemini/uploads';
 import type { UploadTransferPayload } from '../../../src/shared/attachments';
@@ -242,6 +244,64 @@ describe('P2 Attachment Upload — content script verification, injection & clea
 
     const ok = setupComposerDom({ withFileInput: true });
     expect(findUniqueComposerFileInput(ok.composer, 1)).toBe(ok.fileInput);
+  });
+
+  it('selects the unique matching input in Gemini 3-input uploader DOM (image/video vs direct doc vs menu doc)', () => {
+    const restoreDt = installFakeDataTransfer();
+    try {
+      const { doc, composer } = setupComposerDom({ withFileInput: false });
+      const attachInputProps = (inp: HTMLInputElement) => {
+        let stored: FileList | null = null;
+        Object.defineProperty(inp, 'files', {
+          configurable: true,
+          get: () => stored,
+          set: (v: FileList | null) => { stored = v; }
+        });
+      };
+
+      const menuList = doc.createElement('mat-action-list');
+      const menuUploader = doc.createElement('images-files-uploader');
+      const menuDocInput = doc.createElement('input');
+      menuDocInput.type = 'file';
+      menuDocInput.setAttribute('accept', '.txt,.pdf,.md');
+      attachInputProps(menuDocInput);
+      menuUploader.appendChild(menuDocInput);
+      menuList.appendChild(menuUploader);
+
+      const hiddenUploader = doc.createElement('uploader');
+      const mediaInput = doc.createElement('input');
+      mediaInput.type = 'file';
+      mediaInput.setAttribute('accept', 'image/*,video/*');
+      attachInputProps(mediaInput);
+
+      const directDocInput = doc.createElement('input');
+      directDocInput.type = 'file';
+      directDocInput.setAttribute('accept', '.txt,.pdf,.md');
+      attachInputProps(directDocInput);
+
+      hiddenUploader.append(menuList, mediaInput, directDocInput);
+      composer.appendChild(hiddenUploader);
+
+      const imgFile = new File([PNG_BYTES], 'ref.png', { type: 'image/png' });
+      const pdfFile = new File([Buffer.from('%PDF-1.4')], 'doc.pdf', { type: 'application/pdf' });
+      expect(findComposerFileInputForFile(composer, imgFile, 1)).toBe(mediaInput);
+      expect(findComposerFileInputForFile(composer, pdfFile, 1)).toBe(directDocInput);
+
+      let mediaChanges = 0;
+      let docChanges = 0;
+      let menuChanges = 0;
+      mediaInput.addEventListener('change', () => mediaChanges++);
+      directDocInput.addEventListener('change', () => docChanges++);
+      menuDocInput.addEventListener('change', () => menuChanges++);
+
+      const session = injectFilesIntoComposer(doc, composer as HTMLElement, [imgFile, pdfFile]);
+      expect(session.inputEls).toEqual([mediaInput, directDocInput]);
+      expect(mediaChanges).toBe(1);
+      expect(docChanges).toBe(1);
+      expect(menuChanges).toBe(0);
+    } finally {
+      restoreDt();
+    }
   });
 
   it('injects via DataTransfer, waits for chips + spinner completion + enabled send button, and submits', async () => {

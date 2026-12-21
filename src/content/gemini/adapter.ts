@@ -35,8 +35,7 @@ import {
 } from './human-sim';
 import {
   findComposerRoot,
-  findUniqueComposerFileInput,
-  injectFilesIntoInput,
+  injectFilesIntoComposer,
   UploadFailureInfo,
   UploadInjectionSession,
   verifyAndBuildFiles,
@@ -934,8 +933,7 @@ export class GeminiAdapter {
         try {
           const builtFiles = await verifyAndBuildFiles(opts.files);
           const composerRoot = findComposerRoot(this.doc, inputHit.element);
-          const fileInput = findUniqueComposerFileInput(composerRoot, builtFiles.length);
-          uploadSession = injectFilesIntoInput(this.doc, fileInput, builtFiles, composerRoot);
+          uploadSession = injectFilesIntoComposer(this.doc, composerRoot, builtFiles);
           await waitForUploadsReady(uploadSession, getSendBtn, {
             signal: opts.signal,
             timeoutMs: opts.uploadReadyTimeoutMs,

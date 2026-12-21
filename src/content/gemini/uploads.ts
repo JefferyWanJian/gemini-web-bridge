@@ -53,6 +53,7 @@ const UPLOAD_ERROR_SELECTOR = [
 export interface UploadInjectionSession {
   composerRoot: HTMLElement;
   inputEl: HTMLInputElement;
+  inputEls: HTMLInputElement[];
   baselineChips: Set<Element>;
   expectedCount: number;
   cleanup: () => boolean;
@@ -190,6 +191,73 @@ export function findComposerRoot(doc: Document, inputEl?: HTMLElement | null): H
   return doc.querySelector<HTMLElement>('main') ?? doc.body;
 }
 
+function inputAcceptsFile(inp: HTMLInputElement, file: File): boolean {
+  const acceptRaw = (inp.getAttribute('accept') ?? '').trim().toLowerCase();
+  if (!acceptRaw) return false;
+  const tokens = acceptRaw.split(',').map((t) => t.trim()).filter(Boolean);
+  const mime = (file.type || '').trim().toLowerCase();
+  const extIdx = file.name.lastIndexOf('.');
+  const ext = extIdx > 0 ? file.name.slice(extIdx).toLowerCase() : '';
+  return tokens.some((tok) => {
+    if (tok === '*/*') return true;
+    if (tok.endsWith('/*')) {
+      return mime.startsWith(tok.slice(0, -1));
+    }
+    if (tok.startsWith('.')) {
+      return Boolean(ext) && tok === ext;
+    }
+    return Boolean(mime) && tok === mime;
+  });
+}
+
+export function findComposerFileInputForFile(
+  composerRoot: ParentNode,
+  file: File,
+  fileCount: number
+): HTMLInputElement {
+  // File inputs are routinely visually hidden (display:none/opacity:0), so do not filter by visibility.
+  const inputs = Array.from(composerRoot.querySelectorAll<HTMLInputElement>('input[type="file"]')).filter(
+    (inp) => !inp.disabled
+  );
+  if (inputs.length === 0) {
+    throw {
+      code: 'UPLOAD_FAILED' as BridgeErrorCode,
+      message: '未在 Gemini 输入区找到文件上传控件 (input[type="file"])',
+      diagnostics: { reason: 'file_input_missing', fileCount, readyCount: 0, cleanupOk: true }
+    } satisfies UploadFailureInfo;
+  }
+  if (inputs.length === 1) {
+    return inputs[0]!;
+  }
+
+  const matching = inputs.filter((inp) => inputAcceptsFile(inp, file));
+  if (matching.length === 0) {
+    throw {
+      code: 'UPLOAD_FAILED' as BridgeErrorCode,
+      message: '未在 Gemini 输入区找到匹配该文件类型的上传控件',
+      diagnostics: { reason: 'file_input_missing', fileCount, readyCount: 0, cleanupOk: true }
+    } satisfies UploadFailureInfo;
+  }
+  if (matching.length === 1) {
+    return matching[0]!;
+  }
+
+  // Gemini renders a duplicate document input inside the menu list (images-files-uploader / mat-action-list)
+  // alongside the direct hidden uploader inputs under div.hidden-uploader > uploader.
+  const direct = matching.filter(
+    (inp) => !inp.closest('mat-action-list, images-files-uploader')
+  );
+  if (direct.length === 1) {
+    return direct[0]!;
+  }
+
+  throw {
+    code: 'UPLOAD_FAILED' as BridgeErrorCode,
+    message: 'Gemini 输入区存在多个匹配的文件上传控件，无法唯一确认',
+    diagnostics: { reason: 'file_input_ambiguous', fileCount, readyCount: 0, cleanupOk: true }
+  } satisfies UploadFailureInfo;
+}
+
 export function findUniqueComposerFileInput(
   composerRoot: ParentNode,
   fileCount: number
@@ -271,7 +339,7 @@ function hasVisibleUploadError(composerRoot: ParentNode): boolean {
 export function cleanupBridgeAttachmentChips(
   composerRoot: ParentNode,
   baselineChips: Set<Element>,
-  inputEl?: HTMLInputElement | null
+  inputEl?: HTMLInputElement | HTMLInputElement[] | null
 ): boolean {
   let ok = true;
   try {
@@ -285,11 +353,14 @@ export function cleanupBridgeAttachmentChips(
       }
       reliableClick(dismissBtn);
     }
-    if (inputEl && inputEl.isConnected) {
-      try {
-        inputEl.value = '';
-      } catch {
-        // ignore read-only file input clear errors in synthetic environments
+    const inputs = Array.isArray(inputEl) ? inputEl : inputEl ? [inputEl] : [];
+    for (const inp of inputs) {
+      if (inp && inp.isConnected) {
+        try {
+          inp.value = '';
+        } catch {
+          // ignore read-only file input clear errors in synthetic environments
+        }
       }
     }
     const remaining = getComposerAttachmentChips(composerRoot).filter(
@@ -302,6 +373,62 @@ export function cleanupBridgeAttachmentChips(
     ok = false;
   }
   return ok;
+}
+
+export function injectFilesIntoComposer(
+  doc: Document,
+  composerRoot: HTMLElement,
+  files: File[]
+): UploadInjectionSession {
+  const groups = new Map<HTMLInputElement, File[]>();
+  for (const file of files) {
+    const targetInput = findComposerFileInputForFile(composerRoot, file, files.length);
+    const bucket = groups.get(targetInput) ?? [];
+    bucket.push(file);
+    groups.set(targetInput, bucket);
+  }
+  const inputEls = Array.from(groups.keys());
+  const baselineChips = new Set<Element>(getComposerAttachmentChips(composerRoot));
+  const view = doc.defaultView;
+  const DataTransferCtor =
+    (view as (Window & typeof globalThis) | null)?.DataTransfer ??
+    (typeof DataTransfer === 'function' ? DataTransfer : undefined);
+
+  if (typeof DataTransferCtor !== 'function') {
+    throw {
+      code: 'UPLOAD_FAILED' as BridgeErrorCode,
+      message: '浏览器环境不支持 DataTransfer 文件注入',
+      diagnostics: { reason: 'datatransfer_unavailable', fileCount: files.length, readyCount: 0, cleanupOk: true }
+    } satisfies UploadFailureInfo;
+  }
+
+  try {
+    for (const [inputEl, groupFiles] of groups.entries()) {
+      const dt = new DataTransferCtor();
+      for (const file of groupFiles) {
+        dt.items.add(file);
+      }
+      inputEl.files = dt.files;
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  } catch {
+    const cleanupOk = cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls);
+    throw {
+      code: 'UPLOAD_FAILED' as BridgeErrorCode,
+      message: '无法通过 DataTransfer 注入待上传文件',
+      diagnostics: { reason: 'inject_files_failed', fileCount: files.length, readyCount: 0, cleanupOk }
+    } satisfies UploadFailureInfo;
+  }
+
+  return {
+    composerRoot,
+    inputEl: inputEls[0]!,
+    inputEls,
+    baselineChips,
+    expectedCount: files.length,
+    cleanup: () => cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls)
+  };
 }
 
 export function injectFilesIntoInput(
@@ -344,6 +471,7 @@ export function injectFilesIntoInput(
   return {
     composerRoot,
     inputEl,
+    inputEls: [inputEl],
     baselineChips,
     expectedCount: files.length,
     cleanup: () => cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEl)
