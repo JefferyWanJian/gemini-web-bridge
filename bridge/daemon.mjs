@@ -317,13 +317,15 @@ function readJsonBody(req) {
   });
 }
 
-function sendJson(res, statusCode, data) {
+function sendJson(res, statusCode, data, extraHeaders = undefined) {
   if (res.writableEnded) return;
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    ...(statusCode === 413 ? { Connection: 'close' } : {}),
+    ...(extraHeaders || {})
   });
   res.end(body);
 }
@@ -1376,7 +1378,17 @@ export function createBridgeDaemon(options = {}) {
         });
         return sendJson(res, 201, meta);
       } catch (err) {
-        return sendJson(res, err.statusCode || 400, {
+        const statusCode = err.statusCode || 400;
+        if (statusCode === 413 && typeof res.once === 'function') {
+          res.once('finish', () => {
+            try {
+              req.destroy?.();
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return sendJson(res, statusCode, {
           error: {
             message: err.message || String(err),
             type: 'invalid_request_error',

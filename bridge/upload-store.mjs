@@ -192,9 +192,9 @@ export function parseMultipartUpload(
       currentChunks = [];
       buf = Buffer.alloc(0);
       try {
-        req.destroy?.();
+        req.pause?.();
       } catch {
-        // ignore destroy failures
+        // ignore pause failures
       }
       rejectPromise(err);
     };
@@ -439,7 +439,7 @@ export function readOctetStreamUpload(
       settled = true;
       chunks.length = 0;
       try {
-        req.destroy?.();
+        req.pause?.();
       } catch {
         // ignore
       }

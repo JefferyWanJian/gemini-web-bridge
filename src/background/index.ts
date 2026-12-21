@@ -217,8 +217,14 @@ async function dispatchToGemini(
         throw createNavigationMismatchError(task.route, tab, 'post_ready_check');
       }
       // Mark before IPC. Lost acknowledgement must never replay a submission.
-      if (!await store.markTaskDispatched(task.taskId)) return;
-      if (store.getSnapshot().activeTask?.taskId !== task.taskId) return;
+      if (!await store.markTaskDispatched(task.taskId)) {
+        pendingTaskUploads.delete(task.taskId);
+        return;
+      }
+      if (store.getSnapshot().activeTask?.taskId !== task.taskId) {
+        pendingTaskUploads.delete(task.taskId);
+        return;
+      }
       if (!localBridge.ownsTask(task.taskId)) throw new Error('Request connection lost');
       const reply = await chrome.tabs.sendMessage(target.tabId, command);
       pendingTaskUploads.delete(task.taskId);
