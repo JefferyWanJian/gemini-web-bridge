@@ -65,6 +65,13 @@ export type BridgeErrorCode =
   | 'SECRET_DETECTED'
   | 'PAGE_UNRESPONSIVE'
   | 'ATTACHMENT_FAILED'
+  | 'INVALID_UPLOAD_FILE'
+  | 'UPLOAD_NOT_FOUND'
+  | 'UPLOAD_EXPIRED'
+  | 'UPLOAD_LIMIT_EXCEEDED'
+  | 'UPLOAD_NOT_SUPPORTED'
+  | 'UPLOAD_FAILED'
+  | 'UPLOAD_TIMEOUT'
   | 'INTERNAL_ERROR';
 
 export type GeminiAuthState =
@@ -224,6 +231,7 @@ export type BridgeCommand =
         prompt: string;
         newChat: boolean;
         timeoutMs?: number;
+        files?: import('./attachments').UploadTransferPayload[];
       };
     }
   | {

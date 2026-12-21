@@ -565,7 +565,7 @@ function detectVideoMagic(bytes, expectedMime) {
   return '';
 }
 
-function validateMagicAndType(filename, mime, bytes) {
+export function validateMagicAndType(filename, mime, bytes) {
   if (detectExecutableMagic(bytes)) {
     return { ok: false, reason: 'executable_not_allowed' };
   }

@@ -51,7 +51,16 @@ declare class Buffer extends Uint8Array {
   slice(start?: number, end?: number): Buffer;
 }
 
+declare module 'node:crypto' {
+  export interface Hash {
+    update(data: string | Uint8Array): Hash;
+    digest(encoding: 'hex'): string;
+  }
+  export function createHash(algorithm: string): Hash;
+}
+
 declare module 'node:fs' {
+  export function chmodSync(path: string, mode: number): void;
   export function existsSync(path: string): boolean;
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): void;
   export function mkdtempSync(prefix: string): string;
@@ -63,8 +72,8 @@ declare module 'node:fs' {
   export function unlinkSync(path: string): void;
   export function writeFileSync(path: string, data: string | Uint8Array, options?: unknown): void;
   export function copyFileSync(source: string, destination: string): void;
-  export function statSync(path: string): { size: number; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean };
-  export function lstatSync(path: string): { size: number; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean };
+  export function statSync(path: string): { size: number; mode: number; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean };
+  export function lstatSync(path: string): { size: number; mode: number; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean };
   export function realpathSync(path: string): string;
 }
 

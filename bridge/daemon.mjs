@@ -1,4 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -13,6 +14,13 @@ import {
   formatOpenAIMessagesToPrompt
 } from './openai-format.mjs';
 import { conversationStore, museTasks, parseRoute } from './conversations.mjs';
+import {
+  makeUploadError,
+  parseMultipartUpload,
+  readOctetStreamUpload,
+  UPLOAD_LIMITS,
+  UploadStore
+} from './upload-store.mjs';
 import { upgradeToWebSocket } from './ws-server.mjs';
 
 const SERVER_VERSION = '1.2.3';
@@ -77,6 +85,13 @@ export const TASK_ERROR_STATUS_MAP = Object.freeze({
   GEMINI_TAB_CLOSED: 502,
   TAB_NAVIGATED: 502,
   ATTACHMENT_FAILED: 502,
+  INVALID_UPLOAD_FILE: 400,
+  UPLOAD_NOT_FOUND: 404,
+  UPLOAD_EXPIRED: 410,
+  UPLOAD_LIMIT_EXCEEDED: 413,
+  UPLOAD_NOT_SUPPORTED: 501,
+  UPLOAD_FAILED: 502,
+  UPLOAD_TIMEOUT: 504,
   INTERNAL_ERROR: 502
 });
 
@@ -152,7 +167,10 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'lastTextLength',
   'hasMedia',
   'stopVisible',
-  'actionBarPresent'
+  'actionBarPresent',
+  'fileCount',
+  'readyCount',
+  'cleanupOk'
 ]);
 
 function sanitizeDiagnosticOrigin(value) {
@@ -314,6 +332,7 @@ export function createBridgeDaemon(options = {}) {
   const conversations = conversationStore(options);
   let routingReady = false;
   let supportsModelSwitch = false;
+  let supportsFileUpload = false;
   const authConfig = ensureAuthConfig(options);
   const attachmentStore = new AttachmentStore({
     outputDir: options.outputDir,
@@ -321,6 +340,17 @@ export function createBridgeDaemon(options = {}) {
     maxVideoBytes: options.maxVideoBytes,
     maxCount: options.maxAttachments,
     maxTotalBytes: options.maxTotalAttachmentBytes,
+    now: options.now
+  });
+  const uploadStore = new UploadStore({
+    uploadDir: options.uploadDir,
+    authDir: options.authDir,
+    ephemeral: options.ephemeral,
+    maxFilesPerRequest: options.maxUploadFiles,
+    maxImageBytes: options.maxUploadImageBytes,
+    maxFileBytes: options.maxUploadFileBytes,
+    maxTotalBytes: options.maxUploadTotalBytes,
+    ttlMs: options.uploadTtlMs,
     now: options.now
   });
   if (!options.ephemeral && options.persistConfig !== false) {
@@ -385,6 +415,13 @@ export function createBridgeDaemon(options = {}) {
       current.acceptTimer = null;
     }
     if (outcome.ok) {
+      if (current.fileIds?.length > 0 && current.cleanupUploadsOnSuccess !== false) {
+        try {
+          uploadStore.removeMany(current.fileIds);
+        } catch {
+          // Best-effort post-submit cleanup; TTL sweep handles leftovers.
+        }
+      }
       const attachmentSummary = summarizeAttachmentIssues(outcome.attachments);
       const attachmentError = sanitizeAttachmentErrorForLog(outcome.attachmentError);
       if (attachmentError || attachmentSummary.rejectedCount > 0) {
@@ -587,6 +624,13 @@ export function createBridgeDaemon(options = {}) {
           code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
         });
       }
+      if (next.fileIds?.length > 0 && !supportsFileUpload) {
+        throw makeUploadError(
+          501,
+          'UPLOAD_NOT_SUPPORTED',
+          'Connected Chrome extension does not declare supportsFileUpload: true'
+        );
+      }
       next.binding = conversations.resolve(next.route, next.requestId);
     } catch (error) {
       finishActiveRequest({ ok: false, error });
@@ -699,8 +743,47 @@ export function createBridgeDaemon(options = {}) {
       switchModel: next.route.switchModel,
       accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true,
-      timeoutMs: next.timeoutMs
+      timeoutMs: next.timeoutMs,
+      ...(next.uploadFiles?.length > 0 ? { files: next.uploadFiles } : {})
     });
+  }
+
+  function parseFileIds(raw) {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) {
+      throw makeUploadError(400, 'INVALID_UPLOAD_FILE', 'file_ids must be an array of upload_id strings', {
+        reason: 'invalid_file_ids'
+      });
+    }
+    if (raw.length === 0) return [];
+    if (raw.length > uploadStore.maxFilesPerRequest) {
+      throw makeUploadError(
+        413,
+        'UPLOAD_LIMIT_EXCEEDED',
+        `At most ${uploadStore.maxFilesPerRequest} files are allowed per request`,
+        {
+          reason: 'too_many_files',
+          diagnostics: { fileCount: raw.length, readyCount: 0 }
+        }
+      );
+    }
+    return raw;
+  }
+
+  function prepareUploadFiles(rawFileIds) {
+    const fileIds = parseFileIds(rawFileIds);
+    if (fileIds.length === 0) {
+      return { fileIds: [], uploadFiles: [] };
+    }
+    if (isExtensionTransportOpen() && isExtensionHealthy() && !supportsFileUpload) {
+      throw makeUploadError(
+        501,
+        'UPLOAD_NOT_SUPPORTED',
+        'Connected Chrome extension does not declare supportsFileUpload: true'
+      );
+    }
+    const uploadFiles = uploadStore.resolveForSubmit(fileIds);
+    return { fileIds, uploadFiles };
   }
 
   function enqueueGeminiRequest({
@@ -710,7 +793,10 @@ export function createBridgeDaemon(options = {}) {
     onChunk,
     onQueued,
     preferPopup,
-    failIfBusy = false
+    failIfBusy = false,
+    fileIds = [],
+    uploadFiles = [],
+    cleanupUploadsOnSuccess = true
   }) {
     const availability = getExtensionAvailabilityError();
     if (availability) {
@@ -756,6 +842,9 @@ export function createBridgeDaemon(options = {}) {
         route,
         timeoutMs: clampedTimeout,
         preferPopup,
+        fileIds,
+        uploadFiles,
+        cleanupUploadsOnSuccess,
         onChunk: typeof onChunk === 'function' ? onChunk : null,
         timer: null,
         resolve,
@@ -802,6 +891,7 @@ export function createBridgeDaemon(options = {}) {
       case 'HELLO':
         routingReady = msg.fixedConversations === true;
         supportsModelSwitch = msg.fixedModelSwitch === true;
+        supportsFileUpload = msg.supportsFileUpload === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
         return;
@@ -1064,6 +1154,7 @@ export function createBridgeDaemon(options = {}) {
       extensionStale: transportOpen && !healthy,
       extensionVersion,
       fixedConversations: routingReady && isExtensionHealthy(),
+      supportsFileUpload: supportsFileUpload && isExtensionHealthy(),
       extensionLastSeenAgeMs:
         extensionLastSeenAt === null ? null : Math.max(0, now - extensionLastSeenAt),
       extensionLastPongAgeMs:
@@ -1255,6 +1346,77 @@ export function createBridgeDaemon(options = {}) {
       return handleAttachmentDownload(req, res, pathname);
     }
 
+    if (req.method === 'POST' && pathname === '/v1/uploads') {
+      try {
+        const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
+        let parsed;
+        if (contentType.startsWith('multipart/form-data')) {
+          parsed = await parseMultipartUpload(req, String(req.headers?.['content-type'] || ''), {
+            maxFileBytes: uploadStore.maxFileBytes,
+            maxTotalRequestBytes: uploadStore.maxTotalBytes + UPLOAD_LIMITS.maxMultipartOverheadBytes
+          });
+        } else if (contentType.startsWith('application/octet-stream')) {
+          parsed = await readOctetStreamUpload(req, {
+            maxFileBytes: uploadStore.maxFileBytes
+          });
+        } else {
+          return sendJson(res, 415, {
+            error: {
+              message: 'Unsupported Content-Type: use multipart/form-data or application/octet-stream (inline base64 is not supported)',
+              type: 'invalid_request_error',
+              code: 'INVALID_UPLOAD_FILE'
+            }
+          });
+        }
+        const meta = uploadStore.saveFile({
+          filename: parsed.filename,
+          mimeType: parsed.mimeType,
+          bytes: parsed.bytes,
+          expectedSha256: parsed.sha256
+        });
+        return sendJson(res, 201, meta);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, {
+          error: {
+            message: err.message || String(err),
+            type: 'invalid_request_error',
+            code: err.code || 'INVALID_UPLOAD_FILE',
+            ...(err.reason ? { reason: err.reason } : {})
+          }
+        });
+      }
+    }
+
+    const uploadIdMatch = /^\/v1\/uploads\/([^/]+)$/.exec(pathname);
+    if (uploadIdMatch && (req.method === 'GET' || req.method === 'DELETE')) {
+      let uploadId;
+      try {
+        uploadId = decodeURIComponent(uploadIdMatch[1] || '');
+      } catch {
+        return sendJson(res, 404, {
+          error: {
+            message: 'Upload not found',
+            type: 'invalid_request_error',
+            code: 'UPLOAD_NOT_FOUND'
+          }
+        });
+      }
+      try {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, uploadStore.getMetadata(uploadId));
+        }
+        return sendJson(res, 200, uploadStore.remove(uploadId));
+      } catch (err) {
+        return sendJson(res, err.statusCode || 404, {
+          error: {
+            message: err.message || String(err),
+            type: 'invalid_request_error',
+            code: err.code || 'UPLOAD_NOT_FOUND'
+          }
+        });
+      }
+    }
+
     // Pin by connector base path even when the client strips custom body fields.
     const scoped = /^\/muse\/(x|radar|research)(\/v1\/(?:models|chat\/completions))$/.exec(pathname);
     const apiPath = scoped?.[2] ?? pathname;
@@ -1291,6 +1453,7 @@ export function createBridgeDaemon(options = {}) {
           model: body.model,
           prompt
         });
+        const { fileIds, uploadFiles } = prepareUploadFiles(body.file_ids);
         const failIfBusy =
           body.fail_if_busy === true || req.headers?.['x-bridge-no-queue'] === '1';
         const result = await enqueueGeminiRequest({
@@ -1298,7 +1461,10 @@ export function createBridgeDaemon(options = {}) {
           route: parseRoute(body),
           timeoutMs,
           preferPopup: body.prefer_popup ?? true,
-          failIfBusy
+          failIfBusy,
+          fileIds,
+          uploadFiles,
+          cleanupUploadsOnSuccess: body.delete_uploads_after_submit !== false
         });
         const responseBody = {
           ok: true,
@@ -1361,6 +1527,8 @@ export function createBridgeDaemon(options = {}) {
           model,
           prompt
         });
+        const { fileIds, uploadFiles } = prepareUploadFiles(body.file_ids);
+        const cleanupUploadsOnSuccess = body.delete_uploads_after_submit !== false;
         const failIfBusy =
           body.fail_if_busy === true || req.headers?.['x-bridge-no-queue'] === '1';
 
@@ -1369,7 +1537,10 @@ export function createBridgeDaemon(options = {}) {
             prompt,
             route,
             timeoutMs,
-            failIfBusy
+            failIfBusy,
+            fileIds,
+            uploadFiles,
+            cleanupUploadsOnSuccess
           });
           return sendJson(res, 200, {
             conversationId: result.conversationId,
@@ -1441,6 +1612,9 @@ export function createBridgeDaemon(options = {}) {
           route,
           timeoutMs,
           failIfBusy,
+          fileIds,
+          uploadFiles,
+          cleanupUploadsOnSuccess,
           onQueued: (id) => { boundReqId = id; },
           onChunk: (fullChunkText) => {
             if (clientClosed) return;
@@ -1533,6 +1707,8 @@ export function createBridgeDaemon(options = {}) {
       extensionWs.close(1000, 'replaced by newer extension connection');
     }
     routingReady = false;
+    supportsModelSwitch = false;
+    supportsFileUpload = false;
     extensionWs = ws;
     extensionStale = false;
     extensionLastError = null;
@@ -1601,6 +1777,16 @@ export function createBridgeDaemon(options = {}) {
   }, heartbeatIntervalMs);
   heartbeat.unref?.();
 
+  const uploadSweepIntervalMs = Math.min(uploadStore.ttlMs, 5 * 60_000);
+  const uploadSweepTimer = setInterval(() => {
+    try {
+      uploadStore.sweepExpired();
+    } catch {
+      // Best-effort sweep
+    }
+  }, uploadSweepIntervalMs);
+  uploadSweepTimer.unref?.();
+
   function getActualPort() {
     const addr = server.address();
     return typeof addr === 'object' && addr ? addr.port : authConfig.port;
@@ -1609,6 +1795,7 @@ export function createBridgeDaemon(options = {}) {
   return {
     authConfig,
     attachmentStore,
+    uploadStore,
     server,
     handleHttpRequest,
     attachExtensionSocket,
@@ -1628,7 +1815,15 @@ export function createBridgeDaemon(options = {}) {
     },
     stop() {
       clearInterval(heartbeat);
+      clearInterval(uploadSweepTimer);
       clearCooldownTimer();
+      if (uploadStore.ephemeralDir) {
+        try {
+          rmSync(uploadStore.rootDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup errors
+        }
+      }
       if (extensionWs) {
         socketCloseReasons.set(extensionWs, {
           code: 'SHUTDOWN',

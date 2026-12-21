@@ -9,7 +9,7 @@ import {
   queryStrict
 } from '../../shared/selectors';
 import { AttachmentStatus, BridgeErrorCode, LIMITS } from '../../shared/types';
-import { AttachmentPayload } from '../../shared/attachments';
+import { AttachmentPayload, UploadTransferPayload } from '../../shared/attachments';
 import {
   AttachmentExtractionOptions,
   extractAttachmentsDetailed,
@@ -33,6 +33,15 @@ import {
   readInputText,
   reliableClick
 } from './human-sim';
+import {
+  findComposerRoot,
+  findUniqueComposerFileInput,
+  injectFilesIntoInput,
+  UploadFailureInfo,
+  UploadInjectionSession,
+  verifyAndBuildFiles,
+  waitForUploadsReady
+} from './uploads';
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
@@ -63,6 +72,9 @@ export interface SendAndStreamOptions {
   mediaReadyTimeoutMs?: number;
   mediaReadyPollMs?: number;
   taskTimeoutMs?: number;
+  files?: UploadTransferPayload[];
+  uploadReadyTimeoutMs?: number;
+  uploadReadyPollMs?: number;
   signal: AbortSignal;
   completionStableMs?: number;
   throttleMs?: number;
@@ -834,9 +846,15 @@ export class GeminiAdapter {
     let bridgeInjected = false;
     let submitted = false;
     let injectResult: InjectResult | null = null;
+    let uploadSession: UploadInjectionSession | null = null;
     const cleanupUnsubmitted = (): boolean => {
+      let filesCleaned = true;
+      if (!submitted && uploadSession) {
+        filesCleaned = uploadSession.cleanup();
+        uploadSession = null;
+      }
       if (submitted || !bridgeInjected || !wasEmptyBeforeInject) {
-        return false;
+        return filesCleaned;
       }
       if (!inputHit.element.isConnected) {
         return false;
@@ -864,7 +882,7 @@ export class GeminiAdapter {
           element: inputHit.element
         };
       }
-      return cleared;
+      return cleared && filesCleaned;
     };
 
     if (wasEmptyBeforeInject) {
@@ -910,6 +928,37 @@ export class GeminiAdapter {
             : {}),
           reason: 'inject_verify_failed'
         });
+      }
+
+      if (Array.isArray(opts.files) && opts.files.length > 0) {
+        try {
+          const builtFiles = await verifyAndBuildFiles(opts.files);
+          const composerRoot = findComposerRoot(this.doc, inputHit.element);
+          const fileInput = findUniqueComposerFileInput(composerRoot, builtFiles.length);
+          uploadSession = injectFilesIntoInput(this.doc, fileInput, builtFiles, composerRoot);
+          await waitForUploadsReady(uploadSession, getSendBtn, {
+            signal: opts.signal,
+            timeoutMs: opts.uploadReadyTimeoutMs,
+            pollMs: opts.uploadReadyPollMs
+          });
+        } catch (uploadErr) {
+          const info =
+            uploadErr && typeof uploadErr === 'object' && 'code' in uploadErr && 'message' in uploadErr
+              ? (uploadErr as UploadFailureInfo)
+              : null;
+          const cleanupOk = cleanupUnsubmitted();
+          if (info) {
+            throw new GeminiAdapterError(info.code, info.message, {
+              ...info.diagnostics,
+              cleanupOk: info.diagnostics.cleanupOk === false ? false : cleanupOk
+            });
+          }
+          throw new GeminiAdapterError('UPLOAD_FAILED', '附件注入或等待上传就绪失败', {
+            fileCount: opts.files.length,
+            readyCount: 0,
+            cleanupOk
+          });
+        }
       }
 
       const [minDelay, maxDelay] = opts.humanDelayRange ?? [

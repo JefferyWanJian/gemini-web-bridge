@@ -1,4 +1,4 @@
-import type { AttachmentPayload } from './attachments';
+import type { AttachmentPayload, UploadTransferPayload } from './attachments';
 import { AttachmentStatus, BridgeErrorCode } from './types';
 
 export type DaemonToExtensionMessage =
@@ -16,6 +16,7 @@ export type DaemonToExtensionMessage =
       accountIndex?: number | null;
       preferPopup?: boolean;
       timeoutMs?: number;
+      files?: UploadTransferPayload[];
     }
   | {
       type: 'CANCEL_REQUEST';
@@ -42,6 +43,7 @@ export type ExtensionToDaemonMessage =
       type: 'HELLO';
       fixedConversations: true;
       fixedModelSwitch: true;
+      supportsFileUpload?: boolean;
       extensionVersion: string;
     }
   | {

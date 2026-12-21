@@ -59,7 +59,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     return false;
   }
 
-  const { taskId, prompt, newChat, route, timeoutMs } = message.payload;
+  const { taskId, prompt, newChat, route, timeoutMs, files } = message.payload;
   if (message.type === 'EXECUTE_FIXED_V2' && !route) {
     sendResponse({ ok: false });
     return false;
@@ -126,6 +126,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       newChat,
       route,
       taskTimeoutMs: timeoutMs,
+      ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
       onConversation: (id) => {
         conversationId = id;
         const cmd: BridgeCommand = { type: 'GEMINI_CONVERSATION', payload: { taskId, conversationId: id } };

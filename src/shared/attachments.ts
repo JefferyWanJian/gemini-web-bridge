@@ -43,6 +43,28 @@ export const ATTACHMENT_LIMITS = {
   MAX_CANVAS_CHARS: 2 * 1024 * 1024
 } as const;
 
+export const UPLOAD_LIMITS = {
+  MAX_FILES_PER_REQUEST: 4,
+  MAX_IMAGE_BYTES: 10 * 1024 * 1024,
+  MAX_FILE_BYTES: 20 * 1024 * 1024,
+  MAX_TOTAL_BYTES: 30 * 1024 * 1024,
+  TTL_MS: 30 * 60 * 1000,
+  READY_TIMEOUT_MS: 30_000,
+  READY_POLL_MS: 250
+} as const;
+
+export interface UploadFileDescriptor {
+  uploadId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+}
+
+export interface UploadTransferPayload extends UploadFileDescriptor {
+  base64: string;
+}
+
 export const EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
   'exe',
   'msi',

@@ -5,7 +5,7 @@ import {
   isLoopbackWsUrl,
   sanitizeLocalBridgeWsUrl
 } from '../shared/local-bridge-protocol';
-import type { AttachmentPayload } from '../shared/attachments';
+import type { AttachmentPayload, UploadTransferPayload } from '../shared/attachments';
 import {
   AttachmentStatus,
   BridgeErrorCode,
@@ -27,6 +27,7 @@ export interface LocalBridgeHandlers {
     accountIndex?: number | null;
     preferPopup?: boolean;
     timeoutMs?: number;
+    files?: UploadTransferPayload[];
   }) => Promise<{ taskId: string }>;
   onCancelTask: (taskId: string) => Promise<void>;
   onResetBridge?: (opts: {
@@ -234,7 +235,13 @@ export class LocalBridgeClient {
         this.lastDaemonSeenAt = Date.now();
         this.lastPingAt = 0;
         const version = chrome.runtime.getManifest?.().version ?? '1.2.3';
-        this.send({ type: 'HELLO', fixedConversations: true, fixedModelSwitch: true, extensionVersion: version });
+        this.send({
+          type: 'HELLO',
+          fixedConversations: true,
+          fixedModelSwitch: true,
+          supportsFileUpload: true,
+          extensionVersion: version
+        });
         this.sendStatusReport();
       });
 
@@ -402,7 +409,8 @@ export class LocalBridgeClient {
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
             preferPopup: msg.preferPopup,
-            timeoutMs: msg.timeoutMs
+            timeoutMs: msg.timeoutMs,
+            ...(Array.isArray(msg.files) && msg.files.length > 0 ? { files: msg.files } : {})
           });
           if (!originSocket || originSocket !== this.socket) {
             await this.handlers.onCancelTask(taskId);

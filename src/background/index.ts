@@ -1,4 +1,4 @@
-import type { AttachmentDescriptor } from '../shared/attachments';
+import type { AttachmentDescriptor, UploadTransferPayload } from '../shared/attachments';
 import {
   BridgeCommand,
   BridgeErrorCode,
@@ -26,6 +26,10 @@ const store = new SessionTaskStore({
 // does not falsely abort a newly created Gemini tab before EXECUTE_ON_GEMINI.
 const dispatchingGeminiTabs = new Set<number>();
 
+// Keeps inbound upload bytes strictly in memory so chrome.storage.session
+// quota (10 MiB in MV3) is never exceeded by binary attachment payloads.
+const pendingTaskUploads = new Map<string, UploadTransferPayload[]>();
+
 const localBridge = new LocalBridgeClient({
   onAskGemini: async (req) => {
     const prevActive = store.getSnapshot().activeTask;
@@ -40,6 +44,9 @@ const localBridge = new LocalBridgeClient({
       newChat: req.newChat,
       timeoutMs: req.timeoutMs
     });
+    if (Array.isArray(req.files) && req.files.length > 0) {
+      pendingTaskUploads.set(task.taskId, req.files);
+    }
     if (shouldDispatchImmediately) {
       void dispatchToGemini(task, {
         accountIndex: req.accountIndex,
@@ -51,6 +58,7 @@ const localBridge = new LocalBridgeClient({
     return { taskId: task.taskId };
   },
   onCancelTask: async (taskId) => {
+    pendingTaskUploads.delete(taskId);
     const res = await store.cancelTask(taskId);
     await sendAbortToGemini(res.abortedGeminiTabId, res.abortedTaskId, true);
     if (res.abortedGeminiTabId !== null && res.abortedGeminiTabId !== undefined) {
@@ -61,6 +69,7 @@ const localBridge = new LocalBridgeClient({
     }
   },
   onResetBridge: async ({ clearQueue, reason }) => {
+    pendingTaskUploads.clear();
     const res = await store.forceReset({ clearQueue, reason });
     dispatchingGeminiTabs.clear();
     await sendAbortToGemini(res.abortedGeminiTabId, res.abortedTaskId, true);
@@ -190,6 +199,7 @@ async function dispatchToGemini(
       );
     }
 
+    const pendingFiles = pendingTaskUploads.get(task.taskId);
     const command: BridgeCommand = {
       type: task.route ? 'EXECUTE_FIXED_V2' : 'EXECUTE_ON_GEMINI',
       payload: {
@@ -197,7 +207,8 @@ async function dispatchToGemini(
         route: task.route,
         prompt: task.prompt,
         newChat: task.newChat,
-        timeoutMs: task.timeoutMs
+        timeoutMs: task.timeoutMs,
+        ...(pendingFiles && pendingFiles.length > 0 ? { files: pendingFiles } : {})
       }
     };
     if (task.route) {
@@ -210,12 +221,15 @@ async function dispatchToGemini(
       if (store.getSnapshot().activeTask?.taskId !== task.taskId) return;
       if (!localBridge.ownsTask(task.taskId)) throw new Error('Request connection lost');
       const reply = await chrome.tabs.sendMessage(target.tabId, command);
+      pendingTaskUploads.delete(task.taskId);
       if (!reply?.ok) throw new Error('Fixed conversation receiver unavailable');
     } else {
       await sendWithRetry(target.tabId, command);
+      pendingTaskUploads.delete(task.taskId);
       await store.markTaskDispatched(task.taskId);
     }
   } catch (err) {
+    pendingTaskUploads.delete(task.taskId);
     const message = err instanceof Error ? err.message : String(err);
     const errCode =
       err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
