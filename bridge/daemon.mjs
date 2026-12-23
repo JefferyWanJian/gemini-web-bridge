@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -6,6 +6,21 @@ import { pathToFileURL } from 'node:url';
 import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs';
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
 import { persistPublicBaseUrlFromEnv, resolvePublicBaseUrl } from './bridge-config.mjs';
+import {
+  createEventBus,
+  DEFAULT_MAX_RETURN_EVENTS,
+  MAX_RETURN_EVENTS,
+  MAX_WAIT_SECONDS,
+  sanitizeAttachmentMetadata,
+  sanitizeConversationId,
+  sanitizeSafeText,
+  sanitizeShortLabel
+} from './event-bus.mjs';
+import {
+  createJobStore,
+  DEFAULT_LIST_JOBS_LIMIT,
+  MAX_LIST_JOBS_LIMIT
+} from './job-store.mjs';
 import {
   buildChatCompletionChunk,
   buildChatCompletionResponse,
@@ -34,6 +49,18 @@ const DEFAULT_MIN_INTERVAL_MS = 2_500;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
+const DEFAULT_WAIT_TIMEOUT_SECONDS = 25;
+const LATE_RESULT_TTL_MS = 30 * 60_000;
+const LATE_RESULT_MAX_ENTRIES = 100;
+const JOB_ID_RE = /^job_[a-f0-9]{16}$|^req_[a-zA-Z0-9_-]{6,64}$/;
+const LATE_RESULT_ELIGIBLE_CODES = new Set([
+  'TIMEOUT',
+  'EXTENSION_NO_ACK',
+  'CONVERSATION_SWITCH_TIMEOUT',
+  'CANCELLED',
+  'EXTENSION_DISCONNECTED',
+  'EXTENSION_STALE'
+]);
 
 const VIDEO_PROMPT_RE =
   /(?:生成.*(?:视频|动画|短片)|(?:generate|create|make|render)\s+(?:an?\s+|the\s+)?(?:video|clip|animation)|\bveo\b)/i;
@@ -92,6 +119,7 @@ export const TASK_ERROR_STATUS_MAP = Object.freeze({
   UPLOAD_NOT_SUPPORTED: 501,
   UPLOAD_FAILED: 502,
   UPLOAD_TIMEOUT: 504,
+  DAEMON_RESTARTED: 503,
   INTERNAL_ERROR: 502
 });
 
@@ -355,6 +383,45 @@ export function createBridgeDaemon(options = {}) {
     ttlMs: options.uploadTtlMs,
     now: options.now
   });
+  const eventBus = createEventBus(options);
+  const jobStore = createJobStore(options);
+  const activeWaitControllers = new Set();
+  const lateResultCandidates = new Map();
+  const lateResultByTaskId = new Map();
+  const lateResultTtlMs =
+    typeof options.lateResultTtlMs === 'number' && options.lateResultTtlMs >= 0
+      ? options.lateResultTtlMs
+      : LATE_RESULT_TTL_MS;
+  const nowMsFn = () => {
+    if (typeof options.now === 'function') {
+      const val = options.now();
+      return val instanceof Date ? val.getTime() : Number(val);
+    }
+    return Date.now();
+  };
+
+  // Startup recovery: never auto-resubmit unfinished jobs to Gemini.
+  for (const pending of jobStore.listUnfinished()) {
+    const restartMsg = '守护进程已重启，未决任务已安全收敛且未自动重发，请人工核对网页后再决定';
+    const evt = eventBus.publish({
+      eventType: 'job.failed',
+      jobId: pending.jobId,
+      taskId: pending.taskId,
+      conversationId: pending.conversationId,
+      taskName: pending.taskName,
+      channel: pending.channel,
+      status: 'failed',
+      errorCode: 'DAEMON_RESTARTED',
+      errorMessage: restartMsg,
+      terminal: true
+    });
+    jobStore.update(pending.jobId, {
+      status: 'failed',
+      errorCode: 'DAEMON_RESTARTED',
+      errorMessage: restartMsg,
+      terminalCursor: evt?.cursor ?? pending.terminalCursor ?? null
+    });
+  }
   if (!options.ephemeral && options.persistConfig !== false) {
     persistPublicBaseUrlFromEnv(options);
   }
@@ -398,6 +465,382 @@ export function createBridgeDaemon(options = {}) {
     if (cooldownTimer !== null) {
       clearTimeout(cooldownTimer);
       cooldownTimer = null;
+    }
+  }
+
+  function resolveAttachmentOutcome(metas, extensionAttachmentStatus, extensionAttachmentError, saveError) {
+    const attachmentError = extensionAttachmentError || saveError || undefined;
+    const summary = summarizeAttachmentIssues(metas);
+    let attachmentStatus = extensionAttachmentStatus;
+    if (saveError && summary.storedCount === 0) {
+      attachmentStatus = 'extract_failed';
+    } else if (saveError && summary.storedCount > 0) {
+      attachmentStatus = 'partial';
+    } else if (!attachmentStatus) {
+      if (summary.storedCount > 0) {
+        attachmentStatus = summary.rejectedCount > 0 || attachmentError ? 'partial' : 'ok';
+      } else if (summary.rejectedCount > 0 || attachmentError) {
+        attachmentStatus = 'extract_failed';
+      }
+    }
+    return { attachmentStatus, attachmentError };
+  }
+
+  function deterministicLateJobId(requestId) {
+    return `job_${createHash('sha256').update(String(requestId)).digest('hex').slice(0, 16)}`;
+  }
+
+  function pruneLateResultCandidates(nowMs = nowMsFn()) {
+    for (const [reqId, candidate] of lateResultCandidates) {
+      if (nowMs - candidate.createdAtMs > lateResultTtlMs || candidate.done) {
+        if (candidate.taskId && lateResultByTaskId.get(candidate.taskId) === reqId) {
+          lateResultByTaskId.delete(candidate.taskId);
+        }
+        lateResultCandidates.delete(reqId);
+      }
+    }
+    if (lateResultCandidates.size > LATE_RESULT_MAX_ENTRIES) {
+      const dropCount = lateResultCandidates.size - LATE_RESULT_MAX_ENTRIES;
+      const keys = [...lateResultCandidates.keys()];
+      for (let i = 0; i < dropCount; i += 1) {
+        const reqId = keys[i];
+        const candidate = lateResultCandidates.get(reqId);
+        if (candidate?.taskId && lateResultByTaskId.get(candidate.taskId) === reqId) {
+          lateResultByTaskId.delete(candidate.taskId);
+        }
+        lateResultCandidates.delete(reqId);
+      }
+    }
+  }
+
+  function registerLateTaskId(candidate, taskId) {
+    if (!candidate || typeof taskId !== 'string' || !taskId) return;
+    if (candidate.taskId && lateResultByTaskId.get(candidate.taskId) === candidate.requestId) {
+      lateResultByTaskId.delete(candidate.taskId);
+    }
+    candidate.taskId = taskId;
+    lateResultByTaskId.set(taskId, candidate.requestId);
+  }
+
+  function registerLateResultCandidate(entry, settledCode) {
+    if (!entry || !entry.dispatchedAt || !LATE_RESULT_ELIGIBLE_CODES.has(settledCode)) return;
+    pruneLateResultCandidates();
+    const candidate = {
+      requestId: entry.requestId,
+      taskId: typeof entry.taskId === 'string' && entry.taskId ? entry.taskId : null,
+      jobId: entry.jobId || deterministicLateJobId(entry.requestId),
+      hasExistingJob: Boolean(entry.jobId),
+      binding: entry.binding || null,
+      route: entry.route || null,
+      channel: sanitizeShortLabel(entry.channel, 64),
+      taskName: sanitizeShortLabel(entry.taskName ?? entry.route?.name, 128),
+      conversationId: sanitizeConversationId(entry.binding?.id ?? entry.route?.id),
+      fileIds: Array.isArray(entry.fileIds) ? entry.fileIds : [],
+      cleanupUploadsOnSuccess: entry.cleanupUploadsOnSuccess !== false,
+      settledCode,
+      createdAtMs: nowMsFn(),
+      settling: false,
+      done: false
+    };
+    lateResultCandidates.set(candidate.requestId, candidate);
+    if (candidate.taskId) {
+      lateResultByTaskId.set(candidate.taskId, candidate.requestId);
+    }
+  }
+
+  function findLateResultCandidate(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    pruneLateResultCandidates();
+    if (typeof msg.requestId === 'string' && lateResultCandidates.has(msg.requestId)) {
+      return lateResultCandidates.get(msg.requestId);
+    }
+    if (typeof msg.taskId === 'string' && lateResultByTaskId.has(msg.taskId)) {
+      const reqId = lateResultByTaskId.get(msg.taskId);
+      return lateResultCandidates.get(reqId) || null;
+    }
+    return null;
+  }
+
+  function removeLateResultCandidate(candidate) {
+    if (!candidate) return;
+    candidate.done = true;
+    if (candidate.taskId && lateResultByTaskId.get(candidate.taskId) === candidate.requestId) {
+      lateResultByTaskId.delete(candidate.taskId);
+    }
+    lateResultCandidates.delete(candidate.requestId);
+  }
+
+  function publishAndUpdateJobTerminal(entry, outcome) {
+    if (!entry?.jobId) return;
+    const taskId =
+      typeof outcome.taskId === 'string'
+        ? outcome.taskId
+        : typeof entry.taskId === 'string'
+          ? entry.taskId
+          : null;
+    const taskName = sanitizeShortLabel(entry.taskName ?? entry.route?.name, 128);
+    const channel = sanitizeShortLabel(entry.channel, 64);
+
+    if (outcome.ok) {
+      const conversationId = sanitizeConversationId(outcome.conversationId ?? entry.binding?.id ?? entry.route?.id);
+      const attachmentMetas = sanitizeAttachmentMetadata(outcome.attachments);
+      const finalText = typeof outcome.finalText === 'string' ? outcome.finalText : '';
+      const attachmentStatus = outcome.attachmentStatus || null;
+      const attachmentError = sanitizeSafeText(outcome.attachmentError) || null;
+      const evt = eventBus.publish({
+        eventType: 'job.done',
+        jobId: entry.jobId,
+        taskId,
+        conversationId,
+        taskName,
+        channel,
+        status: 'done',
+        errorCode: null,
+        errorMessage: null,
+        textPreview: finalText,
+        attachments: attachmentMetas,
+        attachmentStatus,
+        attachmentError,
+        terminal: true
+      });
+      jobStore.update(entry.jobId, {
+        status: 'done',
+        taskId,
+        conversationId,
+        replyPreview: finalText,
+        attachments: attachmentMetas,
+        attachmentStatus,
+        attachmentError,
+        errorCode: null,
+        errorMessage: null,
+        terminalCursor: evt?.cursor ?? null
+      });
+      return;
+    }
+
+    const err = outcome.error;
+    const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
+    const isTimeout =
+      code === 'TIMEOUT' ||
+      code === 'EXTENSION_NO_ACK' ||
+      code === 'CONVERSATION_SWITCH_TIMEOUT';
+    const terminalStatus = isTimeout ? 'timed_out' : 'failed';
+    const conversationId = sanitizeConversationId(entry.binding?.id ?? entry.route?.id);
+    const errorMessage = sanitizeSafeText(err?.message || code);
+    const evt = eventBus.publish({
+      eventType: `job.${terminalStatus}`,
+      jobId: entry.jobId,
+      taskId,
+      conversationId,
+      taskName,
+      channel,
+      status: terminalStatus,
+      errorCode: code,
+      errorMessage,
+      terminal: true
+    });
+    jobStore.update(entry.jobId, {
+      status: terminalStatus,
+      taskId,
+      conversationId,
+      errorCode: code,
+      errorMessage,
+      terminalCursor: evt?.cursor ?? null
+    });
+  }
+
+  function failQueuedEntry(item, err) {
+    if (item?.jobId) {
+      try {
+        publishAndUpdateJobTerminal(item, { ok: false, error: err });
+      } catch {
+        // Keep queue cleanup resilient.
+      }
+    }
+    item.reject(err);
+  }
+
+  function handleLateTaskDone(candidate, msg) {
+    candidate.settling = true;
+    if (typeof msg.taskId === 'string' && msg.taskId && !candidate.taskId) {
+      registerLateTaskId(candidate, msg.taskId);
+    }
+    const rawConversationId = sanitizeConversationId(msg.conversationId);
+    if (rawConversationId) {
+      candidate.conversationId = rawConversationId;
+      if (candidate.binding) {
+        try {
+          conversations.observe(candidate.binding, rawConversationId);
+        } catch {
+          // Never discard a late generated result because of a binding mismatch.
+        }
+      }
+    }
+    const finalText = typeof msg.finalText === 'string' ? msg.finalText : '';
+    const taskId = typeof msg.taskId === 'string' && msg.taskId ? msg.taskId : candidate.taskId;
+    const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+    const extensionAttachmentStatus =
+      typeof msg.attachmentStatus === 'string' && msg.attachmentStatus.trim()
+        ? msg.attachmentStatus.trim()
+        : undefined;
+    const extensionAttachmentError =
+      typeof msg.attachmentError === 'string' && msg.attachmentError.trim()
+        ? msg.attachmentError.trim()
+        : '';
+    void attachmentStore
+      .saveAll(rawAttachments)
+      .then((metas) => ({ metas, saveError: '' }))
+      .catch((err) => ({
+        metas: [],
+        saveError: `附件回传落盘失败：${err instanceof Error ? err.message : String(err)}`
+      }))
+      .then(({ metas, saveError }) => {
+        if (candidate.done) return;
+        if (candidate.fileIds?.length > 0 && candidate.cleanupUploadsOnSuccess !== false) {
+          try {
+            uploadStore.removeMany(candidate.fileIds);
+          } catch {
+            // Best-effort cleanup
+          }
+        }
+        const { attachmentStatus, attachmentError } = resolveAttachmentOutcome(
+          metas,
+          extensionAttachmentStatus,
+          extensionAttachmentError,
+          saveError
+        );
+        const safeAttachmentError = sanitizeSafeText(attachmentError) || null;
+        const attachmentMetas = sanitizeAttachmentMetadata(metas);
+        const resolvedConversationId = sanitizeConversationId(
+          msg.conversationId ?? candidate.conversationId ?? candidate.binding?.id
+        );
+        try {
+          // Terminal-first durability: persist event BEFORE updating job store.
+          const evt = eventBus.publish({
+            eventType: 'job.done',
+            jobId: candidate.jobId,
+            taskId: taskId || null,
+            conversationId: resolvedConversationId,
+            taskName: candidate.taskName,
+            channel: candidate.channel,
+            status: 'done',
+            errorCode: null,
+            errorMessage: null,
+            textPreview: finalText,
+            attachments: attachmentMetas,
+            attachmentStatus: attachmentStatus || null,
+            attachmentError: safeAttachmentError,
+            lateResult: true,
+            terminal: true
+          });
+          const existing = jobStore.getByJobId(candidate.jobId);
+          const nowIso = new Date(nowMsFn()).toISOString();
+          jobStore.upsert({
+            ...(existing || {
+              jobId: candidate.jobId,
+              requestId: candidate.requestId,
+              channel: candidate.channel,
+              taskName: candidate.taskName,
+              createdAt: new Date(candidate.createdAtMs).toISOString(),
+              idempotencyKey: null,
+              cursor: evt?.cursor ?? null
+            }),
+            requestId: candidate.requestId,
+            taskId: taskId || existing?.taskId || null,
+            conversationId: resolvedConversationId || existing?.conversationId || null,
+            status: 'done',
+            errorCode: null,
+            errorMessage: null,
+            replyPreview: finalText,
+            attachments: attachmentMetas,
+            attachmentStatus: attachmentStatus || null,
+            attachmentError: safeAttachmentError,
+            lateResult: true,
+            terminalCursor: evt?.cursor ?? existing?.terminalCursor ?? null,
+            updatedAt: nowIso
+          });
+          removeLateResultCandidate(candidate);
+          try {
+            logger(
+              `[GeminiWebBridge] late_result_captured ${JSON.stringify({
+                ts: nowIso,
+                event: 'late_result_captured',
+                jobId: candidate.jobId,
+                requestId: candidate.requestId,
+                taskId: taskId || null,
+                conversationId: resolvedConversationId,
+                attachmentCount: attachmentMetas.length,
+                lateResult: true
+              })}`
+            );
+          } catch {
+            // ignore logging failures
+          }
+        } catch (err) {
+          candidate.settling = false;
+          try {
+            logger(
+              `[GeminiWebBridge] late_result_persist_failed ${JSON.stringify({
+                jobId: candidate.jobId,
+                requestId: candidate.requestId,
+                error: err instanceof Error ? err.message : String(err)
+              })}`
+            );
+          } catch {
+            // ignore logging failures
+          }
+        }
+      });
+  }
+
+  function handleLateTaskError(candidate, msg) {
+    const code = typeof msg.code === 'string' && msg.code ? msg.code : 'INTERNAL_ERROR';
+    // Ignore late CANCELLED ack triggered by our own timeout cancel.
+    if (code === 'CANCELLED') return;
+    if (typeof msg.taskId === 'string' && msg.taskId && !candidate.taskId) {
+      registerLateTaskId(candidate, msg.taskId);
+    }
+    const taskId = typeof msg.taskId === 'string' && msg.taskId ? msg.taskId : candidate.taskId;
+    const errorMessage = sanitizeSafeText(msg.message || code);
+    const nowIso = new Date(nowMsFn()).toISOString();
+    try {
+      const evt = eventBus.publish({
+        eventType: 'job.failed',
+        jobId: candidate.jobId,
+        taskId: taskId || null,
+        conversationId: candidate.conversationId,
+        taskName: candidate.taskName,
+        channel: candidate.channel,
+        status: 'failed',
+        errorCode: code,
+        errorMessage,
+        lateResult: true,
+        terminal: true
+      });
+      const existing = jobStore.getByJobId(candidate.jobId);
+      jobStore.upsert({
+        ...(existing || {
+          jobId: candidate.jobId,
+          requestId: candidate.requestId,
+          channel: candidate.channel,
+          taskName: candidate.taskName,
+          createdAt: new Date(candidate.createdAtMs).toISOString(),
+          idempotencyKey: null,
+          cursor: evt?.cursor ?? null
+        }),
+        requestId: candidate.requestId,
+        taskId: taskId || existing?.taskId || null,
+        conversationId: candidate.conversationId || existing?.conversationId || null,
+        status: 'failed',
+        errorCode: code,
+        errorMessage,
+        lateResult: true,
+        terminalCursor: evt?.cursor ?? existing?.terminalCursor ?? null,
+        updatedAt: nowIso
+      });
+      removeLateResultCandidate(candidate);
+    } catch {
+      // Leave candidate un-finalized if persistence fails.
     }
   }
 
@@ -452,6 +895,9 @@ export function createBridgeDaemon(options = {}) {
           // Logging failures must not break request settlement.
         }
       }
+      if (current.jobId) {
+        publishAndUpdateJobTerminal(current, outcome);
+      }
       current.resolve(outcome);
     } else {
       const err = outcome.error;
@@ -473,6 +919,10 @@ export function createBridgeDaemon(options = {}) {
       } catch {
         // Logging failures must not break request settlement.
       }
+      if (current.jobId) {
+        publishAndUpdateJobTerminal(current, outcome);
+      }
+      registerLateResultCandidate(current, code);
       current.reject(err);
     }
     scheduleNextDispatch();
@@ -585,7 +1035,8 @@ export function createBridgeDaemon(options = {}) {
       }
       while (pendingQueue.length > 0) {
         const item = pendingQueue.shift();
-        item.reject(
+        failQueuedEntry(
+          item,
           Object.assign(new Error(availability.message), {
             statusCode: availability.statusCode,
             code: availability.code
@@ -643,6 +1094,23 @@ export function createBridgeDaemon(options = {}) {
     next.accepted = false;
     next.chunksReceived = 0;
     next.lastChunkAt = null;
+    if (next.jobId) {
+      const boundConversationId = sanitizeConversationId(next.binding?.id ?? next.route?.id);
+      eventBus.publish({
+        eventType: 'job.started',
+        jobId: next.jobId,
+        taskId: next.taskId ?? null,
+        conversationId: boundConversationId,
+        taskName: sanitizeShortLabel(next.taskName ?? next.route?.name, 128),
+        channel: sanitizeShortLabel(next.channel, 64),
+        status: 'started',
+        terminal: false
+      });
+      jobStore.update(next.jobId, {
+        status: 'started',
+        conversationId: boundConversationId
+      });
+    }
 
     next.acceptTimer = setTimeout(() => {
       if (activeRequest?.requestId === next.requestId && !next.accepted) {
@@ -798,7 +1266,11 @@ export function createBridgeDaemon(options = {}) {
     failIfBusy = false,
     fileIds = [],
     uploadFiles = [],
-    cleanupUploadsOnSuccess = true
+    cleanupUploadsOnSuccess = true,
+    jobId = null,
+    requestId: customRequestId = null,
+    channel = null,
+    taskName = null
   }) {
     const availability = getExtensionAvailabilityError();
     if (availability) {
@@ -835,11 +1307,17 @@ export function createBridgeDaemon(options = {}) {
 
     const requestedTimeout = Number(timeoutMs) || DEFAULT_TIMEOUT_MS;
     const clampedTimeout = Math.min(Math.max(minRequestTimeoutMs, requestedTimeout), MAX_TIMEOUT_MS);
-    const requestId = `req_${randomUUID().slice(0, 12)}`;
+    const requestId =
+      typeof customRequestId === 'string' && customRequestId
+        ? customRequestId
+        : `req_${randomBytes(6).toString('hex')}`;
 
     return new Promise((resolve, reject) => {
       const entry = {
         requestId,
+        jobId,
+        channel,
+        taskName,
         prompt,
         route,
         timeoutMs: clampedTimeout,
@@ -862,7 +1340,10 @@ export function createBridgeDaemon(options = {}) {
     const idx = pendingQueue.findIndex((item) => item.requestId === requestId);
     if (idx !== -1) {
       const [removed] = pendingQueue.splice(idx, 1);
-      removed.reject(Object.assign(new Error('Request cancelled by client'), { statusCode: 499, code: 'CANCELLED' }));
+      failQueuedEntry(
+        removed,
+        Object.assign(new Error('Request cancelled by client'), { statusCode: 499, code: 'CANCELLED' })
+      );
       return;
     }
     if (activeRequest?.requestId === requestId) {
@@ -933,10 +1414,24 @@ export function createBridgeDaemon(options = {}) {
           activeRequest.accepted = true;
           if (typeof msg.taskId === 'string') {
             activeRequest.taskId = msg.taskId;
+            if (activeRequest.jobId) {
+              try {
+                jobStore.update(activeRequest.jobId, { taskId: msg.taskId, status: 'started' });
+              } catch {
+                // Best-effort metadata update.
+              }
+            }
           }
           if (activeRequest.acceptTimer) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
+          }
+          return;
+        }
+        {
+          const candidate = findLateResultCandidate(msg);
+          if (candidate && typeof msg.taskId === 'string' && !candidate.taskId) {
+            registerLateTaskId(candidate, msg.taskId);
           }
         }
         return;
@@ -958,14 +1453,47 @@ export function createBridgeDaemon(options = {}) {
 
       case 'TASK_CONVERSATION':
       case 'TASK_DONE':
-        if (!activeRequest || activeRequest.requestId !== msg.requestId || activeRequest.settlingAttachments) return;
+        if (!activeRequest || activeRequest.requestId !== msg.requestId) {
+          const candidate = findLateResultCandidate(msg);
+          if (candidate) {
+            if (msg.type === 'TASK_CONVERSATION') {
+              const cid = sanitizeConversationId(msg.conversationId);
+              if (cid) {
+                candidate.conversationId = cid;
+                if (candidate.binding) {
+                  try {
+                    conversations.observe(candidate.binding, cid);
+                  } catch {
+                    // Do not abort late-result capture on binding mismatch.
+                  }
+                }
+              }
+            } else if (!candidate.settling && !candidate.done) {
+              handleLateTaskDone(candidate, msg);
+            }
+          }
+          return;
+        }
+        if (activeRequest.settlingAttachments) return;
         try {
           conversations.observe(activeRequest.binding, msg.conversationId);
         } catch (error) {
           finishActiveRequest({ ok: false, error });
           return;
         }
-        if (msg.type === 'TASK_CONVERSATION') return;
+        if (msg.type === 'TASK_CONVERSATION') {
+          if (activeRequest.jobId) {
+            const cid = sanitizeConversationId(msg.conversationId);
+            if (cid) {
+              try {
+                jobStore.update(activeRequest.jobId, { conversationId: cid });
+              } catch {
+                // Best-effort metadata update.
+              }
+            }
+          }
+          return;
+        }
         {
           activeRequest.settlingAttachments = true;
           activeRequest.accepted = true;
@@ -995,20 +1523,12 @@ export function createBridgeDaemon(options = {}) {
             }))
             .then(({ metas, saveError }) => {
               if (activeRequest?.requestId !== msg.requestId) return;
-              const attachmentError = extensionAttachmentError || saveError || undefined;
-              const summary = summarizeAttachmentIssues(metas);
-              let attachmentStatus = extensionAttachmentStatus;
-              if (saveError && summary.storedCount === 0) {
-                attachmentStatus = 'extract_failed';
-              } else if (saveError && summary.storedCount > 0) {
-                attachmentStatus = 'partial';
-              } else if (!attachmentStatus) {
-                if (summary.storedCount > 0) {
-                  attachmentStatus = summary.rejectedCount > 0 || attachmentError ? 'partial' : 'ok';
-                } else if (summary.rejectedCount > 0 || attachmentError) {
-                  attachmentStatus = 'extract_failed';
-                }
-              }
+              const { attachmentStatus, attachmentError } = resolveAttachmentOutcome(
+                metas,
+                extensionAttachmentStatus,
+                extensionAttachmentError,
+                saveError
+              );
               finishActiveRequest({
                 ok: true,
                 conversationId: msg.conversationId,
@@ -1041,6 +1561,13 @@ export function createBridgeDaemon(options = {}) {
             ...(diagnostics ? { diagnostics } : {})
           });
           finishActiveRequest({ ok: false, error: err });
+          return;
+        }
+        {
+          const candidate = findLateResultCandidate(msg);
+          if (candidate && !candidate.settling && !candidate.done) {
+            handleLateTaskError(candidate, msg);
+          }
         }
         return;
     }
@@ -1079,7 +1606,8 @@ export function createBridgeDaemon(options = {}) {
       clearedQueueCount = pendingQueue.length;
       while (pendingQueue.length > 0) {
         const removed = pendingQueue.shift();
-        removed.reject(
+        failQueuedEntry(
+          removed,
           Object.assign(new Error('Request cleared by bridge reset'), {
             statusCode: 499,
             code: 'CANCELLED'
@@ -1101,7 +1629,7 @@ export function createBridgeDaemon(options = {}) {
     let extensionAcked = false;
     let extensionReset = null;
     if (isExtensionTransportOpen()) {
-      const resetId = `rst_${randomUUID().slice(0, 10)}`;
+      const resetId = `rst_${randomBytes(5).toString('hex')}`;
       const waitPromise = new Promise((resolve) => {
         const timer = setTimeout(() => {
           pendingResetWaiters.delete(resetId);
@@ -1443,6 +1971,297 @@ export function createBridgeDaemon(options = {}) {
       });
     }
 
+    if (req.method === 'POST' && pathname === '/v1/jobs') {
+      try {
+        const body = await readJsonBody(req);
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) {
+          return sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'prompt is required' });
+        }
+        if (!body.allow_secrets) {
+          const scan = detectSensitiveSecret(prompt);
+          if (scan.matched) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: 'SECRET_DETECTED',
+              error: `检测到疑似敏感凭据（${scan.reason}），已拦截发送。如确认安全可传 allow_secrets: true。`
+            });
+          }
+        }
+
+        const rawIdemKey = body.idempotency_key !== undefined ? body.idempotency_key : body.idempotencyKey;
+        let idempotencyKey = null;
+        if (rawIdemKey !== undefined && rawIdemKey !== null) {
+          if (typeof rawIdemKey !== 'string') {
+            return sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_IDEMPOTENCY_KEY',
+              error: 'idempotency_key must be a string'
+            });
+          }
+          const trimmedKey = rawIdemKey.trim();
+          if (trimmedKey.length > 128 || /[\u0000-\u001f\u007f]/.test(trimmedKey)) {
+            return sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_IDEMPOTENCY_KEY',
+              error: 'idempotency_key is invalid or too long'
+            });
+          }
+          idempotencyKey = trimmedKey || null;
+        }
+
+        if (idempotencyKey) {
+          const existing = jobStore.getByIdempotencyKey(idempotencyKey);
+          if (existing) {
+            return sendJson(res, 202, {
+              jobId: existing.jobId,
+              status: existing.status,
+              cursor: existing.terminalCursor ?? existing.cursor ?? eventBus.getLatestCursor(),
+              next_cursor: eventBus.getLatestCursor(),
+              deduplicated: true
+            });
+          }
+        }
+
+        if (body.task_name !== undefined && body.task !== undefined && body.task_name !== body.task) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'CONVERSATION_ROUTE_CONFLICT',
+            error: 'task_name and task conflict'
+          });
+        }
+        if (
+          body.account_index !== undefined &&
+          body.account !== undefined &&
+          body.account_index !== body.account
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_ACCOUNT',
+            error: 'account_index and account conflict'
+          });
+        }
+        if (body.file_ids !== undefined && body.upload_ids !== undefined) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_UPLOAD_FILE',
+            error: 'Provide either upload_ids or file_ids, not both'
+          });
+        }
+
+        const effectiveTaskName = body.task_name !== undefined ? body.task_name : body.task;
+        const effectiveAccount = body.account_index !== undefined ? body.account_index : body.account;
+        const routeBody = {
+          ...body,
+          ...(effectiveTaskName !== undefined ? { task_name: effectiveTaskName } : {}),
+          ...(effectiveAccount !== undefined ? { account_index: effectiveAccount } : {})
+        };
+        const route = parseRoute(routeBody);
+        const channel = sanitizeShortLabel(body.channel, 64);
+        const taskName = sanitizeShortLabel(route.name, 128);
+        const timeoutMs = resolveRequestTimeoutMs({
+          explicitTimeoutMs: body.timeout_ms,
+          model: body.model,
+          prompt
+        });
+        const { fileIds, uploadFiles } = prepareUploadFiles(
+          body.file_ids !== undefined ? body.file_ids : body.upload_ids
+        );
+        const preferPopup = body.no_popup === true ? false : (body.prefer_popup ?? true);
+
+        const availability = getExtensionAvailabilityError();
+        if (availability) {
+          if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
+            closeStaleExtension(availability.message);
+          }
+          const message =
+            availability.code === 'EXTENSION_DISCONNECTED'
+              ? 'Chrome 扩展尚未连接到本地桥接服务。请在 Chrome 扩展弹窗中填写 Token 并开启连接。'
+              : availability.message;
+          return sendJson(res, availability.statusCode, {
+            ok: false,
+            code: availability.code,
+            error: message
+          });
+        }
+
+        const jobId = `job_${randomBytes(8).toString('hex')}`;
+        const requestId = `req_${randomBytes(6).toString('hex')}`;
+        const routeConversationId = sanitizeConversationId(route.id);
+
+        const queuedEvt = eventBus.publish({
+          eventType: 'job.queued',
+          jobId,
+          taskId: null,
+          conversationId: routeConversationId,
+          taskName,
+          channel,
+          status: 'queued',
+          terminal: false
+        });
+        jobStore.create({
+          jobId,
+          requestId,
+          taskId: null,
+          status: 'queued',
+          channel,
+          taskName,
+          conversationId: routeConversationId,
+          idempotencyKey,
+          cursor: queuedEvt?.cursor ?? null,
+          terminalCursor: null
+        });
+
+        enqueueGeminiRequest({
+          jobId,
+          requestId,
+          channel,
+          taskName,
+          prompt,
+          route,
+          timeoutMs,
+          preferPopup,
+          fileIds,
+          uploadFiles,
+          cleanupUploadsOnSuccess: body.delete_uploads_after_submit !== false
+        }).catch(() => {});
+
+        return sendJson(res, 202, {
+          jobId,
+          status: 'queued',
+          cursor: queuedEvt?.cursor ?? eventBus.getLatestCursor(),
+          next_cursor: eventBus.getLatestCursor(),
+          deduplicated: false
+        });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, {
+          ok: false,
+          code: err.code || 'INTERNAL_ERROR',
+          error: err.message || String(err),
+          ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
+        });
+      }
+    }
+
+    if (req.method === 'GET' && pathname === '/v1/events/wait') {
+      const rawSince = urlObj.searchParams.get('since');
+      let since = 0;
+      if (rawSince !== null && rawSince !== '') {
+        if (!/^\d+$/.test(rawSince)) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_CURSOR',
+            error: 'since must be a non-negative integer'
+          });
+        }
+        since = Number.parseInt(rawSince, 10);
+      }
+
+      const rawTimeout =
+        urlObj.searchParams.get('timeout') ?? urlObj.searchParams.get('timeoutSeconds');
+      let timeoutSec = DEFAULT_WAIT_TIMEOUT_SECONDS;
+      if (rawTimeout !== null && rawTimeout !== '') {
+        const parsedTimeout = Number(rawTimeout);
+        if (!Number.isFinite(parsedTimeout) || parsedTimeout < 0) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_TIMEOUT',
+            error: 'timeout must be a non-negative number of seconds'
+          });
+        }
+        timeoutSec = Math.min(parsedTimeout, MAX_WAIT_SECONDS);
+      }
+
+      const rawLimit = urlObj.searchParams.get('limit');
+      let limit = DEFAULT_MAX_RETURN_EVENTS;
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_LIMIT',
+            error: 'limit must be a positive integer'
+          });
+        }
+        limit = Math.min(Math.max(Number.parseInt(rawLimit, 10), 1), MAX_RETURN_EVENTS);
+      }
+
+      const ac = new AbortController();
+      activeWaitControllers.add(ac);
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on?.('close', onClose);
+      try {
+        const result = await eventBus.waitForEvents({
+          since,
+          timeoutMs: Math.round(timeoutSec * 1000),
+          limit,
+          signal: ac.signal
+        });
+        if (res.writableEnded) return;
+        return sendJson(res, 200, result);
+      } catch (err) {
+        if (res.writableEnded) return;
+        if (err?.code === 'CURSOR_EXPIRED') {
+          return sendJson(res, 410, {
+            ok: false,
+            code: 'CURSOR_EXPIRED',
+            error: err.message || 'Requested event cursor has expired',
+            min_cursor: err.min_cursor,
+            latest_cursor: err.latest_cursor
+          });
+        }
+        return sendJson(res, err?.statusCode || 500, {
+          ok: false,
+          code: err?.code || 'INTERNAL_ERROR',
+          error: err?.message || String(err)
+        });
+      } finally {
+        activeWaitControllers.delete(ac);
+        res.off?.('close', onClose);
+        res.removeListener?.('close', onClose);
+      }
+    }
+
+    if (req.method === 'GET' && pathname === '/v1/jobs') {
+      const rawLimit = urlObj.searchParams.get('limit');
+      let limit = DEFAULT_LIST_JOBS_LIMIT;
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_LIMIT',
+            error: 'limit must be a positive integer'
+          });
+        }
+        limit = Math.min(Math.max(Number.parseInt(rawLimit, 10), 1), MAX_LIST_JOBS_LIMIT);
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        jobs: jobStore.listRecent(limit),
+        min_cursor: eventBus.getMinCursor(),
+        latest_cursor: eventBus.getLatestCursor()
+      });
+    }
+
+    const jobIdMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
+    if (req.method === 'GET' && jobIdMatch) {
+      let jobId;
+      try {
+        jobId = decodeURIComponent(jobIdMatch[1] || '');
+      } catch {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_JOB_ID', error: 'Malformed job id' });
+      }
+      if (!JOB_ID_RE.test(jobId)) {
+        return sendJson(res, 404, { ok: false, code: 'JOB_NOT_FOUND', error: 'Job not found' });
+      }
+      const job = jobStore.getByJobId(jobId);
+      if (!job) {
+        return sendJson(res, 404, { ok: false, code: 'JOB_NOT_FOUND', error: 'Job not found' });
+      }
+      return sendJson(res, 200, { ok: true, job });
+    }
+
     if (req.method === 'POST' && pathname === '/bridge/ask') {
       try {
         const body = await readJsonBody(req);
@@ -1530,7 +2349,7 @@ export function createBridgeDaemon(options = {}) {
         }
 
         const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemini-web';
-        const completionId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+        const completionId = `chatcmpl-${randomBytes(10).toString('hex')}`;
         const created = Math.floor(Date.now() / 1000);
         const stream = Boolean(body.stream);
         const route = parseRoute(body, scoped ? museTasks[scoped[1]] : undefined);
@@ -1808,6 +2627,8 @@ export function createBridgeDaemon(options = {}) {
     authConfig,
     attachmentStore,
     uploadStore,
+    eventBus,
+    jobStore,
     server,
     handleHttpRequest,
     attachExtensionSocket,
@@ -1829,6 +2650,11 @@ export function createBridgeDaemon(options = {}) {
       clearInterval(heartbeat);
       clearInterval(uploadSweepTimer);
       clearCooldownTimer();
+      for (const ac of activeWaitControllers) {
+        ac.abort();
+      }
+      activeWaitControllers.clear();
+      eventBus.abortAllWaiters();
       if (uploadStore.ephemeralDir) {
         try {
           rmSync(uploadStore.rootDir, { recursive: true, force: true });

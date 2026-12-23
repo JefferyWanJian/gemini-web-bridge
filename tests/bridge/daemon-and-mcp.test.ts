@@ -347,7 +347,14 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
 
     const listRes = await handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const toolNames = listRes.result.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toEqual(['ask_gemini_web', 'gemini_bridge_status']);
+    expect(toolNames).toEqual([
+      'ask_gemini_web',
+      'gemini_bridge_status',
+      'gemini_submit_job',
+      'gemini_wait_events',
+      'gemini_list_jobs',
+      'gemini_get_job'
+    ]);
 
     const statusRes = await handleRpc({
       jsonrpc: '2.0',

@@ -56,6 +56,96 @@ const TOOLS = [
       type: 'object',
       properties: {}
     }
+  },
+  {
+    name: 'gemini_submit_job',
+    description:
+      'Submit an asynchronous Gemini Web job to the global FIFO queue and immediately receive 202 with jobId, status, and initial event cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'The prompt to send to Gemini Web.' },
+        conversation: { type: 'string', description: 'Gemini ID or official chat URL.' },
+        task_name: { type: 'string', description: 'Configured conversation name.' },
+        task: { type: 'string', description: 'Alias for task_name.' },
+        channel: { type: 'string', description: 'Optional caller channel label for tracking.' },
+        model: { type: 'string', description: 'Optional model label (Helium/Neon require an existing conversation).' },
+        new_chat: { type: 'boolean', description: 'Explicit true isolates an untargeted request.' },
+        account: { type: 'number', description: 'Optional Gemini account index.' },
+        timeout_ms: { type: 'number', description: 'Maximum wait time in milliseconds.' },
+        upload_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional staged upload IDs returned by POST /v1/uploads.'
+        },
+        file_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Alias for upload_ids.'
+        },
+        no_popup: { type: 'boolean', description: 'Set true to avoid preferring popup mode.' },
+        idempotency_key: {
+          type: 'string',
+          description: 'Optional caller idempotency key to prevent duplicate enqueue/submit.'
+        },
+        allow_secrets: {
+          type: 'boolean',
+          description: 'Override built-in secret scanner (default: false).',
+          default: false
+        }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'gemini_wait_events',
+    description:
+      'Long-poll persistent GeminiWebBridge cursor events after the given cursor. Returns 410 CURSOR_EXPIRED error metadata when the cursor is older than retention.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'number', description: 'Last seen cursor (default: 0).', default: 0 },
+        timeout: {
+          type: 'number',
+          description: 'Long-poll timeout in seconds (default: 25, max: 55).',
+          default: 25
+        },
+        timeoutSeconds: {
+          type: 'number',
+          description: 'Alias for timeout in seconds (max: 55).'
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum events to return (default: 50, max: 100).',
+          default: 50
+        }
+      }
+    }
+  },
+  {
+    name: 'gemini_list_jobs',
+    description: 'List recent asynchronous GeminiWebBridge jobs (newest first) for reconciliation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Maximum jobs to return (default: 50, max: 100).',
+          default: 50
+        }
+      }
+    }
+  },
+  {
+    name: 'gemini_get_job',
+    description: 'Get the current status and whitelisted result metadata for a single GeminiWebBridge job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by gemini_submit_job.' },
+        job_id: { type: 'string', description: 'Alias for jobId.' }
+      }
+    }
   }
 ];
 
@@ -242,6 +332,184 @@ export function createMcpHandler(config, options = {}) {
               }
             }
           : {})
+      };
+    }
+
+    if (name === 'gemini_submit_job') {
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+      if (!prompt) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Invalid arguments: "prompt" must be a non-empty string.' }]
+        };
+      }
+      const payload = {
+        prompt,
+        ...(args.conversation !== undefined ? { conversation: args.conversation } : {}),
+        ...(args.task_name !== undefined ? { task_name: args.task_name } : {}),
+        ...(args.task !== undefined ? { task: args.task } : {}),
+        ...(args.channel !== undefined ? { channel: args.channel } : {}),
+        ...(args.model !== undefined ? { model: args.model } : {}),
+        ...(args.new_chat !== undefined ? { new_chat: args.new_chat } : {}),
+        ...(args.account !== undefined ? { account: args.account } : {}),
+        ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
+        ...(args.upload_ids !== undefined ? { upload_ids: args.upload_ids } : {}),
+        ...(args.file_ids !== undefined ? { file_ids: args.file_ids } : {}),
+        ...(args.no_popup !== undefined ? { no_popup: args.no_popup } : {}),
+        ...(args.idempotency_key !== undefined ? { idempotency_key: args.idempotency_key } : {}),
+        allow_secrets: Boolean(args.allow_secrets)
+      };
+      const res = await fetchJson(
+        `${baseUrl}/v1/jobs`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authConfig.token}`
+          },
+          body: JSON.stringify(payload)
+        },
+        fetchImpl
+      );
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+            }
+          ],
+          structuredContent: {
+            code: res.data?.code || String(res.status),
+            error: res.data?.error || 'Unknown error'
+          }
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
+        structuredContent: res.data
+      };
+    }
+
+    if (name === 'gemini_wait_events') {
+      const qs = new URLSearchParams();
+      if (args.since !== undefined) qs.set('since', String(args.since));
+      const timeoutVal = args.timeout !== undefined ? args.timeout : args.timeoutSeconds;
+      if (timeoutVal !== undefined) qs.set('timeout', String(timeoutVal));
+      if (args.limit !== undefined) qs.set('limit', String(args.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const res = await fetchJson(
+        `${baseUrl}/v1/events/wait${suffix}`,
+        {
+          headers: { Authorization: `Bearer ${authConfig.token}` }
+        },
+        fetchImpl
+      );
+      if (!res.ok) {
+        const isExpired = res.status === 410 && res.data?.code === 'CURSOR_EXPIRED';
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: isExpired
+                ? JSON.stringify(
+                    {
+                      code: 'CURSOR_EXPIRED',
+                      status: 410,
+                      error: res.data?.error || 'Requested event cursor has expired',
+                      min_cursor: res.data?.min_cursor,
+                      latest_cursor: res.data?.latest_cursor
+                    },
+                    null,
+                    2
+                  )
+                : `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+            }
+          ],
+          structuredContent: {
+            code: res.data?.code || String(res.status),
+            status: res.status,
+            error: res.data?.error || 'Unknown error',
+            ...(res.data?.min_cursor !== undefined ? { min_cursor: res.data.min_cursor } : {}),
+            ...(res.data?.latest_cursor !== undefined ? { latest_cursor: res.data.latest_cursor } : {})
+          }
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
+        structuredContent: res.data
+      };
+    }
+
+    if (name === 'gemini_list_jobs') {
+      const qs = new URLSearchParams();
+      if (args.limit !== undefined) qs.set('limit', String(args.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const res = await fetchJson(
+        `${baseUrl}/v1/jobs${suffix}`,
+        {
+          headers: { Authorization: `Bearer ${authConfig.token}` }
+        },
+        fetchImpl
+      );
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+            }
+          ]
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
+        structuredContent: res.data
+      };
+    }
+
+    if (name === 'gemini_get_job') {
+      const jobId =
+        typeof args.jobId === 'string' && args.jobId.trim()
+          ? args.jobId.trim()
+          : typeof args.job_id === 'string' && args.job_id.trim()
+            ? args.job_id.trim()
+            : '';
+      if (!jobId) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Invalid arguments: "jobId" must be a non-empty string.' }]
+        };
+      }
+      const res = await fetchJson(
+        `${baseUrl}/v1/jobs/${encodeURIComponent(jobId)}`,
+        {
+          headers: { Authorization: `Bearer ${authConfig.token}` }
+        },
+        fetchImpl
+      );
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+            }
+          ],
+          structuredContent: {
+            code: res.data?.code || String(res.status),
+            status: res.status,
+            error: res.data?.error || 'Unknown error'
+          }
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
+        structuredContent: res.data
       };
     }
 

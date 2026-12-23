@@ -37,3 +37,48 @@
 - 用现有 ego lite 在已绑定对话发送上面的纯图片请求。文字允许为空，必须有本轮图片、stored 为 true、无 attachmentError。用现有已授权下载链路核对下载状态 200、大小、格式和落盘 SHA-256 一致，未授权下载应拒绝。再经真实 Muse 连接器复验，单独记录客户端是否展示图片。超时请留存错误码和脱敏 diagnostics，先看网页是否已经提交。
 - 模型专项先检查实际页面是否提供氦或 Helium 和 Neon 的明确标签。要求唯一模式按钮、通过 aria-controls 或 aria-owns 关联的菜单和唯一可用选项。用已绑定目标分别请求两个模型，确认徽标、URL、实际回复及每次仅一条新增消息。只在模拟菜单做过双向切换，真实网页缺少对应标签或控件关系时将阻断模型请求。常规模型固定路由及发图可独立验收。
 - 回滚时暂停任务、排空请求、恢复配套 bridge 和 dist、重启原服务并在原 ego lite 配置中重载同一扩展。按需恢复映射备份，保留新增的绑定证据和附件。旧版无固定路由能力时保持三项任务停用。核对健康与原连接后再恢复其他调用。
+
+## 持久化游标事件信箱与异步任务接口（仅 daemon + MCP）
+
+本次增量 **不改动 Chrome 扩展协议与 `dist/`**，无需重装或重载扩展。所有新增接口沿用原有 Bearer 鉴权、敏感凭据扫描、固定对话隔离与全局 FIFO 单并发限速，且 **严禁自动重试/重发**。
+
+### 存储与保留策略
+
+- `${GEMINI_BRIDGE_HOME}/events.json`（`0600` 原子写）：单调递增 `cursor`，保留 **7 天** / 最多 **1000 条**；超出裁剪并推进 `minCursor`。仅保存轻量摘要与 `/attachments/...` 相对路径，不含 base64、Token 或 prompt 全文。
+- `${GEMINI_BRIDGE_HOME}/jobs.json`（`0600` 原子写）：记录任务元数据（`jobId`/`taskId`/`status`/`channel`/`taskName`/`conversationId`/`errorCode`/`replyPreview`/`attachments`/`idempotencyKey`），保留 **7 天** / 最多 **500 条**。
+- **终态先落盘与迟到结果补落盘**：`done`/`failed`/`timed_out` 事件先原子写入 `events.json` 再更新任务并唤醒等待者；若 `504 TIMEOUT` 或断开后扩展仍回传该 `taskId` 的结果，daemon 会以 `lateResult: true` 补落盘为 `done`/`failed`（不重发）。
+- **启动恢复**：重启时若 `jobs.json` 中仍有 `queued`/`started` 未决任务，安全收敛为 `failed`（`errorCode: "DAEMON_RESTARTED"`，提示人工核对网页），绝不自动重新提交。
+
+### 新增 HTTP 接口
+
+1. `POST /v1/jobs`：接收与 `/bridge/ask` 相同参数（兼容别名 `task`/`account`/`upload_ids`/`no_popup` 及 `channel`、`idempotency_key`），立即返回 `202` `{ jobId, status: "queued", cursor, next_cursor, deduplicated }`；相同 `idempotency_key` 直接返回已有任务。
+2. `GET /v1/events/wait?since=<cursor>&timeout=<sec>&limit=<n>`（兼容 `timeoutSeconds`，上限 `55` 秒）：有新事件立即返回，超时返回空数组与 `timedOut: true`；当 `minCursor > 1 && since < minCursor - 1` 时返回 `410 CURSOR_EXPIRED`（含 `min_cursor`、`latest_cursor`）。
+3. `GET /v1/jobs?limit=50`（上限 `100`，最新倒序）与 `GET /v1/jobs/:jobId`：供 `CURSOR_EXPIRED` 对账与单任务结果查询。
+
+### 新增 MCP 工具
+
+在保留 `ask_gemini_web` 与 `gemini_bridge_status` 的基础上新增：
+- `gemini_submit_job`（调 `POST /v1/jobs`）
+- `gemini_wait_events`（调 `GET /v1/events/wait`，透传 `410 CURSOR_EXPIRED` 的 `min_cursor`/`latest_cursor`）
+- `gemini_list_jobs`（调 `GET /v1/jobs`）
+- `gemini_get_job`（调 `GET /v1/jobs/:jobId`）
+
+### 调用示例
+
+```bash
+# 需预先注入 TOKEN（勿在终端或日志中回显）
+curl -sS -X POST "http://127.0.0.1:18765/v1/jobs" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"prompt":"生成测试摘要","task_name":"Muse-深度研究","channel":"muse-cloud","idempotency_key":"demo-1"}'
+
+curl -sS "http://127.0.0.1:18765/v1/events/wait?since=0&timeout=25" \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -sS "http://127.0.0.1:18765/v1/jobs?limit=20" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### 发布与秒级回滚
+
+- **切换**：保留 `~/Library/Application Support/GeminiWebBridge/release-e2cc3e5a6cec3254` 目录不动。新建 `release-<new-hash>` 快照部署新版 `bridge/`（`dist/` 与原扩展保持不变），在空闲窗口将 `local.orca.gemini-web-bridge` LaunchAgent 指向新快照并重启，核验 `/health` 与一次异步 `POST /v1/jobs` + `GET /v1/events/wait`。
+- **回滚**：将 LaunchAgent 指回 `release-e2cc3e5a6cec3254` 并重启即可秒级回滚，无需重装 Chrome 扩展；保留 `~/.gemini-web-bridge/events.json`、`jobs.json` 与已有附件供事后核对。
