@@ -353,7 +353,8 @@ describe('Local Bridge Daemon + OpenAI-compatible API + MCP Server', () => {
       'gemini_submit_job',
       'gemini_wait_events',
       'gemini_list_jobs',
-      'gemini_get_job'
+      'gemini_get_job',
+      'gemini_get_job_result'
     ]);
 
     const statusRes = await handleRpc({

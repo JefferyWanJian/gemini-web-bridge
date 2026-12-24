@@ -23,6 +23,7 @@ import {
   DEFAULT_LIST_JOBS_LIMIT,
   MAX_LIST_JOBS_LIMIT
 } from './job-store.mjs';
+import { createJobResultStore, JOB_ID_RE } from './job-result-store.mjs';
 import {
   buildChatCompletionChunk,
   buildChatCompletionResponse,
@@ -56,7 +57,6 @@ const DEFAULT_ATTENTION_CHECK_DEBOUNCE_MS = 15_000;
 const DEFAULT_EXTENSION_DISCONNECT_GRACE_MS = 3_000;
 const LATE_RESULT_TTL_MS = 30 * 60_000;
 const LATE_RESULT_MAX_ENTRIES = 100;
-const JOB_ID_RE = /^job_[a-f0-9]{16}$|^req_[a-zA-Z0-9_-]{6,64}$/;
 const LATE_RESULT_ELIGIBLE_CODES = new Set([
   'TIMEOUT',
   'EXTENSION_NO_ACK',
@@ -535,6 +535,7 @@ export function createBridgeDaemon(options = {}) {
   });
   const eventBus = createEventBus(options);
   const jobStore = createJobStore(options);
+  const jobResultStore = createJobResultStore(options);
   const activeWaitControllers = new Set();
   const lateResultCandidates = new Map();
   const lateResultByTaskId = new Map();
@@ -806,6 +807,19 @@ export function createBridgeDaemon(options = {}) {
     lateResultCandidates.delete(candidate.requestId);
   }
 
+  function saveJobResult(job, finalText) {
+    try {
+      jobResultStore.save(job, finalText);
+    } catch {
+      // Result storage is independent of terminal event and job settlement.
+      try {
+        logger(`[GeminiWebBridge] job_result_persist_failed jobId=${job?.jobId}`);
+      } catch {
+        // Logging failures must not break settlement either.
+      }
+    }
+  }
+
   function publishAndUpdateJobTerminal(entry, outcome) {
     if (!entry?.jobId) return;
     const taskId =
@@ -840,7 +854,7 @@ export function createBridgeDaemon(options = {}) {
         attachmentError,
         terminal: true
       });
-      jobStore.update(entry.jobId, {
+      const job = jobStore.update(entry.jobId, {
         status: 'done',
         delivery: 'sent',
         taskId,
@@ -853,6 +867,7 @@ export function createBridgeDaemon(options = {}) {
         errorMessage: null,
         terminalCursor: evt?.cursor ?? null
       });
+      saveJobResult(job, finalText);
       return;
     }
 
@@ -986,7 +1001,7 @@ export function createBridgeDaemon(options = {}) {
           });
           const existing = jobStore.getByJobId(candidate.jobId);
           const nowIso = new Date(nowMsFn()).toISOString();
-          jobStore.upsert({
+          const job = jobStore.upsert({
             ...(existing || {
               jobId: candidate.jobId,
               requestId: candidate.requestId,
@@ -1011,6 +1026,7 @@ export function createBridgeDaemon(options = {}) {
             terminalCursor: evt?.cursor ?? existing?.terminalCursor ?? null,
             updatedAt: nowIso
           });
+          saveJobResult(job, finalText);
           removeLateResultCandidate(candidate);
           resolveAttentionSafe({
             source: 'gemini',
@@ -2704,13 +2720,24 @@ export function createBridgeDaemon(options = {}) {
       });
     }
 
-    const jobIdMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
+    const jobIdMatch = /^\/v1\/jobs\/([^/]+)(\/result)?$/.exec(pathname);
     if (req.method === 'GET' && jobIdMatch) {
       let jobId;
       try {
         jobId = decodeURIComponent(jobIdMatch[1] || '');
       } catch {
         return sendJson(res, 400, { ok: false, code: 'INVALID_JOB_ID', error: 'Malformed job id' });
+      }
+      if (jobIdMatch[2]) {
+        const result = jobResultStore.getByJobId(jobId);
+        if (result) return sendJson(res, 200, { ok: true, ...result });
+        const job = JOB_ID_RE.test(jobId) ? jobStore.getByJobId(jobId) : null;
+        return sendJson(res, 404, {
+          ok: false,
+          code: 'JOB_RESULT_NOT_FOUND',
+          error: 'Job result not found',
+          ...(job ? { status: job.status, delivery: job.delivery ?? null } : {})
+        });
       }
       if (!JOB_ID_RE.test(jobId)) {
         return sendJson(res, 404, { ok: false, code: 'JOB_NOT_FOUND', error: 'Job not found' });
@@ -3168,6 +3195,7 @@ export function createBridgeDaemon(options = {}) {
     uploadStore,
     eventBus,
     jobStore,
+    jobResultStore,
     server,
     handleHttpRequest,
     attachExtensionSocket,

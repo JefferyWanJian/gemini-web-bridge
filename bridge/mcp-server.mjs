@@ -11,6 +11,14 @@ const SERVER_INFO = {
   version: '1.2.3'
 };
 
+const JOB_ID_INPUT = {
+  type: 'object',
+  properties: {
+    jobId: { type: 'string', description: 'Job ID returned by gemini_submit_job.' },
+    job_id: { type: 'string', description: 'Alias for jobId.' }
+  }
+};
+
 const TOOLS = [
   {
     name: 'ask_gemini_web',
@@ -139,13 +147,12 @@ const TOOLS = [
   {
     name: 'gemini_get_job',
     description: 'Get the current status and whitelisted result metadata for a single GeminiWebBridge job.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jobId: { type: 'string', description: 'Job ID returned by gemini_submit_job.' },
-        job_id: { type: 'string', description: 'Alias for jobId.' }
-      }
-    }
+    inputSchema: JOB_ID_INPUT
+  },
+  {
+    name: 'gemini_get_job_result',
+    description: 'Read the saved reply of a completed job (up to 2 MiB of UTF-8 text). Check truncated before using it.',
+    inputSchema: JOB_ID_INPUT
   }
 ];
 
@@ -500,7 +507,7 @@ export function createMcpHandler(config, options = {}) {
       };
     }
 
-    if (name === 'gemini_get_job') {
+    if (name === 'gemini_get_job' || name === 'gemini_get_job_result') {
       const jobId =
         typeof args.jobId === 'string' && args.jobId.trim()
           ? args.jobId.trim()
@@ -514,7 +521,7 @@ export function createMcpHandler(config, options = {}) {
         };
       }
       const res = await fetchJson(
-        `${baseUrl}/v1/jobs/${encodeURIComponent(jobId)}`,
+        `${baseUrl}/v1/jobs/${encodeURIComponent(jobId)}${name === 'gemini_get_job_result' ? '/result' : ''}`,
         {
           headers: { Authorization: `Bearer ${authConfig.token}` }
         },

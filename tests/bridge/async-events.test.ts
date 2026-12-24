@@ -1,8 +1,8 @@
 // @vitest-environment node
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const daemonMod: any = await import('../../bridge/daemon.mjs');
@@ -641,6 +641,150 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
     expect(idleJson.timedOut).toBe(true);
   });
 
+  it('retrieves full UTF-8 replies across restarts without expanding job or event previews', async () => {
+    const dir = makeTempDir();
+    const options = { ephemeral: true, authDir: dir, configDir: dir, outputDir: dir, token: 'test-only' };
+    const daemon = daemonMod.createBridgeDaemon(options);
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+    const headers = { Authorization: `Bearer ${options.token}` };
+    const text = '你好🙂！'.repeat(2500) + 'END_OF_REPLY';
+    const mockWs = createMockExtension((send, { requestId }) => {
+      send({
+        type: 'TASK_DONE', requestId, taskId: 't_long', finalText: text,
+        conversationId: '0123456789abcdef'
+      });
+    });
+    daemon.attachExtensionSocket(mockWs);
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.3' }));
+    const submitted = await invoke('/v1/jobs', {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'private input', new_chat: true })
+    });
+    expect(submitted.status).toBe(202);
+    const { jobId } = await submitted.json() as { jobId: string };
+    await vi.waitFor(() => expect(daemon.jobStore.getByJobId(jobId)?.status).toBe('done'));
+    const path = `/v1/jobs/${jobId}/result`;
+    const response = await invoke(path, { headers });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toEqual({
+      ok: true, jobId, status: 'done', delivery: 'sent', conversationId: '0123456789abcdef',
+      text, textLength: text.length, textBytes: Buffer.byteLength(text), truncated: false,
+      attachments: [], attachmentStatus: null, attachmentError: null, savedAt: expect.any(String)
+    });
+    const preview = text.slice(0, 500);
+    const events = readFileSync(join(dir, 'events.json'), 'utf8');
+    const jobs = readFileSync(join(dir, 'jobs.json'), 'utf8');
+    expect(JSON.parse(events).events.at(-1).textPreview).toBe(preview);
+    expect(JSON.parse(jobs).entries[0].replyPreview).toBe(preview);
+    expect(events + jobs).not.toContain('END_OF_REPLY');
+    for (const uri of ['/v1/jobs', `/v1/jobs/${jobId}`, '/v1/events/wait?since=0&timeout=0']) {
+      const data = await (await invoke(uri, { headers })).text();
+      expect(data).toContain(preview);
+      expect(data).not.toContain('END_OF_REPLY');
+    }
+    const persisted = readFileSync(join(dir, 'job-results', `${jobId}.json`), 'utf8');
+    expect(persisted).not.toContain('private input');
+    expect(persisted).not.toContain(options.token);
+    expect({ ok: true, ...JSON.parse(persisted) }).toEqual(result);
+    await activeDaemons.pop()!.stop();
+    const restarted = daemonMod.createBridgeDaemon(options);
+    activeDaemons.push(restarted);
+    expect(await (await createInMemoryHttpCall(restarted)(path, { headers })).json()).toEqual(result);
+  });
+
+  it('serves a character-safe 2 MiB prefix from an ephemeral daemon without writing bridge state', async () => {
+    const home = makeTempDir();
+    vi.stubEnv('GEMINI_BRIDGE_HOME', home);
+    vi.stubEnv('GEMINI_BRIDGE_CONFIG_DIR', home);
+    try {
+      const daemon = daemonMod.createBridgeDaemon({
+        ephemeral: true, outputDir: makeTempDir(), token: 'test-only'
+      });
+      activeDaemons.push(daemon);
+      const invoke = createInMemoryHttpCall(daemon);
+      const headers = { Authorization: `Bearer ${daemon.authConfig.token}` };
+      const prefix = '界'.repeat(Math.floor(2 * 1024 * 1024 / 3));
+      const text = prefix + '🙂尾';
+      const mockWs = createMockExtension((send, { requestId }) => {
+        send({ type: 'TASK_DONE', requestId, conversationId: '0123456789abcdef', finalText: text });
+      });
+      daemon.attachExtensionSocket(mockWs);
+      mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.3' }));
+      const sub = await invoke('/v1/jobs', {
+        method: 'POST', headers, body: JSON.stringify({ prompt: 'large', new_chat: true })
+      });
+      const { jobId } = await sub.json() as { jobId: string };
+      await vi.waitFor(() => expect(daemon.jobStore.getByJobId(jobId)?.status).toBe('done'));
+      const response = await invoke(`/v1/jobs/${jobId}/result`, { headers });
+      expect(response.status).toBe(200);
+      const result = await response.json() as { text: string };
+      expect(result.text === prefix).toBe(true);
+      expect(result).toMatchObject({ textLength: text.length, textBytes: Buffer.byteLength(text), truncated: true });
+      expect(daemon.jobResultStore.dir).toBeNull();
+      expect(readdirSync(home)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('authenticates before decoding and returns job state only for known IDs without results', async () => {
+    const dir = makeTempDir();
+    const daemon = daemonMod.createBridgeDaemon({
+      ephemeral: true, authDir: dir, outputDir: dir, token: 'test-only', logger: () => {}
+    });
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+    const headers = { Authorization: `Bearer ${daemon.authConfig.token}` };
+    const missing = { ok: false, code: 'JOB_RESULT_NOT_FOUND', error: 'Job result not found' };
+    const get = (id: string) => invoke(`/v1/jobs/${id}/result`, { headers });
+    expect((await invoke('/v1/jobs/job_0000000000000000/result')).status).toBe(401);
+    expect((await invoke('/v1/jobs/%/result')).status).toBe(401);
+    const malformed = await get('%');
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toMatchObject({ code: 'INVALID_JOB_ID' });
+    for (const id of ['job_0000000000000000', 'job_bad', '..%2Fjobs', 'req_ABCDEF%00', 'req_%5C..%5Cabc']) {
+      const res = await get(id);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual(missing);
+    }
+    const jobId = 'req_abcDEF_123-';
+    for (const [status, delivery] of [['queued', null], ['started', 'unknown'], ['failed', 'not_sent'], ['done', 'sent']]) {
+      daemon.jobStore.create({ jobId, status, delivery });
+      const res = await get(jobId);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ ...missing, status, delivery });
+    }
+  });
+
+  it('settles done and publishes the event when independent result persistence fails', async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, 'job-results'), 'not a directory');
+    const logs: string[] = [];
+    const daemon = daemonMod.createBridgeDaemon({
+      ephemeral: true, authDir: dir, outputDir: dir, token: 'test-only',
+      logger: (s: string) => logs.push(s)
+    });
+    activeDaemons.push(daemon);
+    const invoke = createInMemoryHttpCall(daemon);
+    const headers = { Authorization: `Bearer ${daemon.authConfig.token}` };
+    const mockWs = createMockExtension((send, { requestId }) => {
+      send({ type: 'TASK_DONE', requestId, conversationId: '0123456789abcdef', finalText: 'result body' });
+    });
+    daemon.attachExtensionSocket(mockWs);
+    mockWs.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, extensionVersion: '1.2.3' }));
+    const sub = await invoke('/v1/jobs', {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'private input', new_chat: true })
+    });
+    const { jobId } = await sub.json() as { jobId: string };
+    await vi.waitFor(() => expect(daemon.jobStore.getByJobId(jobId)?.status).toBe('done'));
+    expect(daemon.eventBus.getEventsSince(0).at(-1)).toMatchObject({ jobId, status: 'done', terminal: true });
+    expect((await invoke(`/v1/jobs/${jobId}/result`, { headers })).status).toBe(404);
+    expect(logs.join(' ')).toContain('job_result_persist_failed');
+    expect(logs.join(' ')).not.toContain('result body');
+    expect(logs.join(' ')).not.toContain(dir);
+  });
+
   it('captures late TASK_DONE (with image attachment) after 504 TIMEOUT without resending', async () => {
     const dir = makeTempDir();
     const outDir = makeTempDir('gwb-late-files-');
@@ -704,13 +848,20 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
     ).json()) as { job: { status: string } };
     expect(stillTimedOut.job.status).toBe('timed_out');
 
+    const resultPath = `/v1/jobs/${jobId}/result`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const beforeLate = await invoke(resultPath, { headers });
+    expect(beforeLate.status).toBe(404);
+    expect(await beforeLate.json()).toMatchObject({ code: 'JOB_RESULT_NOT_FOUND', status: 'timed_out' });
+
     // Now extension delivers the late TASK_DONE with an image attachment
+    const lateText = 'Late image ready 图片🖼️'.repeat(100);
     savedSend!({
       type: 'TASK_DONE',
       requestId: savedReqId,
       taskId: savedTaskId,
       conversationId: 'fedcba9876543210',
-      finalText: 'Late image ready',
+      finalText: lateText,
       attachments: [
         {
           filename: 'late.png',
@@ -743,7 +894,17 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
     expect(finalJob.status).toBe('done');
     expect(finalJob.lateResult).toBe(true);
     expect(finalJob.conversationId).toBe('fedcba9876543210');
-    expect(finalJob.replyPreview).toBe('Late image ready');
+    expect(finalJob.replyPreview).toBe(lateText.slice(0, 500));
+    const late = await invoke(resultPath, { headers });
+    expect(late.status).toBe(200);
+    expect(await late.json()).toMatchObject({
+      jobId, text: lateText, lateResult: true, status: 'done', delivery: 'sent', attachments: finalJob.attachments
+    });
+    const raw = readFileSync(join(dir, 'job-results', `${jobId}.json`), 'utf8');
+    expect(JSON.parse(raw)).toMatchObject({ text: lateText, lateResult: true });
+    expect(raw).not.toContain(TINY_PNG_BASE64);
+    expect(raw).not.toContain('Generate image');
+    expect(raw).not.toContain(outDir);
     expect(finalJob.attachments.length).toBe(1);
     expect(finalJob.attachments[0]?.stored).toBe(true);
     expect(finalJob.attachments[0]?.downloadPath).toMatch(/^\/attachments\/att_/);
@@ -887,7 +1048,7 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
     expect(json.timedOut).toBe(false);
   });
 
-  it('exposes and executes all 4 new MCP async tools including 410 CURSOR_EXPIRED propagation', async () => {
+  it('exposes and executes all 5 MCP async tools including 410 CURSOR_EXPIRED propagation', async () => {
     const dir = makeTempDir();
     const outDir = makeTempDir('gwb-mcp-async-');
     const token = 'mcp-async-tok';
@@ -935,7 +1096,8 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
       'gemini_submit_job',
       'gemini_wait_events',
       'gemini_list_jobs',
-      'gemini_get_job'
+      'gemini_get_job',
+      'gemini_get_job_result'
     ]);
 
     const submitRes = await handleRpc({
@@ -983,6 +1145,21 @@ describe('daemon async jobs, FIFO, idempotency, late results, restart recovery, 
     expect(getRes.result.isError).toBeUndefined();
     expect(getRes.result.structuredContent.job.status).toBe('done');
     expect(getRes.result.structuredContent.job.replyPreview).toBe('MCP async: hello async');
+
+    const full = await handleRpc({
+      jsonrpc: '2.0', id: 8, method: 'tools/call',
+      params: { name: 'gemini_get_job_result', arguments: { job_id: jobId } }
+    });
+    expect(full.result.isError).toBeUndefined();
+    expect(full.result.structuredContent).toMatchObject({
+      jobId, text: 'MCP async: hello async', truncated: false
+    });
+    const missingResult = await handleRpc({
+      jsonrpc: '2.0', id: 9, method: 'tools/call',
+      params: { name: 'gemini_get_job_result', arguments: { jobId: 'job_0000000000000000' } }
+    });
+    expect(missingResult.result.isError).toBe(true);
+    expect(missingResult.result.structuredContent).toMatchObject({ status: 404, code: 'JOB_RESULT_NOT_FOUND' });
 
     const latestWait = await handleRpc({
       jsonrpc: '2.0',
