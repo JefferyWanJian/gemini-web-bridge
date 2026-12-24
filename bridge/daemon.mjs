@@ -261,10 +261,81 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'hasMedia',
   'stopVisible',
   'actionBarPresent',
+  'phase',
+  'mediaMatchSource',
   'fileCount',
   'readyCount',
   'cleanupOk'
 ]);
+
+const VALID_COMPLETION_PHASES = new Set(['streaming', 'extracting']);
+const VALID_VIDEO_STATES = new Set(['none', 'generating', 'ready_pending', 'ready']);
+const VALID_MEDIA_MATCH_SOURCES = new Set([
+  'prompt_intent',
+  'placeholder_text',
+  'dom_node',
+  'video_state',
+  'none'
+]);
+const AUTH_FAIL_LOG_WINDOW_MS = 15_000;
+
+function sanitizeCompletionGate(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const gate = {};
+  if (typeof raw.phase === 'string' && VALID_COMPLETION_PHASES.has(raw.phase)) {
+    gate.phase = raw.phase;
+  }
+  if (typeof raw.stopVisible === 'boolean') {
+    gate.stopVisible = raw.stopVisible;
+  }
+  if (typeof raw.actionBarPresent === 'boolean') {
+    gate.actionBarPresent = raw.actionBarPresent;
+  }
+  if (typeof raw.videoState === 'string' && VALID_VIDEO_STATES.has(raw.videoState)) {
+    gate.videoState = raw.videoState;
+  }
+  if (
+    typeof raw.lastTextLength === 'number' &&
+    Number.isFinite(raw.lastTextLength) &&
+    raw.lastTextLength >= 0
+  ) {
+    gate.lastTextLength = Math.floor(raw.lastTextLength);
+  }
+  if (
+    typeof raw.mediaMatchSource === 'string' &&
+    VALID_MEDIA_MATCH_SOURCES.has(raw.mediaMatchSource)
+  ) {
+    gate.mediaMatchSource = raw.mediaMatchSource;
+  }
+  return Object.keys(gate).length > 0 ? gate : null;
+}
+
+function detectAuthSource(req, urlObj, { includeWsProtocol = false } = {}) {
+  const sources = [];
+  const hasAuthHeader =
+    typeof req?.headers?.authorization === 'string' && req.headers.authorization.trim().length > 0;
+  if (hasAuthHeader) {
+    sources.push('bearer');
+  }
+  if (urlObj?.searchParams?.has('token')) {
+    sources.push('query');
+  }
+  if (includeWsProtocol) {
+    const protoHeader = req?.headers?.['sec-websocket-protocol'];
+    if (typeof protoHeader === 'string') {
+      const hasWsAuth = protoHeader
+        .split(',')
+        .map((s) => s.trim())
+        .some((p) => p.startsWith('auth.'));
+      if (hasWsAuth) {
+        sources.push('ws_protocol');
+      }
+    }
+  }
+  if (sources.length === 0) return 'none';
+  if (sources.length > 1) return 'multiple';
+  return sources[0];
+}
 
 function sanitizeDiagnosticOrigin(value) {
   if (typeof value !== 'string' || !value) return null;
@@ -295,12 +366,22 @@ export function sanitizeDiagnosticsForLog(raw) {
     if (val === null || typeof val === 'boolean') {
       out[key] = val;
     } else if (typeof val === 'number' && Number.isFinite(val)) {
-      out[key] = val;
+      if (key === 'lastTextLength') {
+        if (val >= 0) out[key] = Math.floor(val);
+      } else {
+        out[key] = val;
+      }
     } else if (typeof val === 'string') {
       if (key === 'actualOrigin') {
         out[key] = sanitizeDiagnosticOrigin(val);
       } else if (key === 'actualPath') {
         out[key] = sanitizeDiagnosticPath(val);
+      } else if (key === 'phase') {
+        if (VALID_COMPLETION_PHASES.has(val)) out[key] = val;
+      } else if (key === 'mediaMatchSource') {
+        if (VALID_MEDIA_MATCH_SOURCES.has(val)) out[key] = val;
+      } else if (key === 'videoState') {
+        if (VALID_VIDEO_STATES.has(val)) out[key] = val;
       } else {
         const stripped = val.split(/[?#]/, 1)[0];
         out[key] = stripped.slice(0, 128);
@@ -556,6 +637,43 @@ export function createBridgeDaemon(options = {}) {
   const acceptTimeoutMs = positiveNumber(options.acceptTimeoutMs, DEFAULT_ACCEPT_TIMEOUT_MS);
   const minRequestTimeoutMs = positiveNumber(options.minRequestTimeoutMs, 5_000);
   const logger = typeof options.logger === 'function' ? options.logger : (line) => console.error(line);
+  const authFailLogState = new Map();
+  function logAuthFailed(transport, req, urlObj, includeWsProtocol = false) {
+    const safeTransport = transport === 'ws' ? 'ws' : 'http';
+    const safePathname = sanitizeDiagnosticPath(urlObj?.pathname || '/') || '/';
+    const authSource = detectAuthSource(req, urlObj, { includeWsProtocol });
+    const key = `${safeTransport}|${safePathname}|${authSource}`;
+    const now = Date.now();
+    const prev = authFailLogState.get(key);
+    if (prev && now - prev.lastLoggedAt < AUTH_FAIL_LOG_WINDOW_MS) {
+      prev.suppressed += 1;
+      return;
+    }
+    const suppressedCount = prev ? prev.suppressed : 0;
+    authFailLogState.set(key, { lastLoggedAt: now, suppressed: 0 });
+    if (authFailLogState.size > 256) {
+      for (const [k, entry] of authFailLogState) {
+        if (now - entry.lastLoggedAt >= AUTH_FAIL_LOG_WINDOW_MS) {
+          authFailLogState.delete(k);
+        }
+        if (authFailLogState.size <= 128) break;
+      }
+    }
+    const record = {
+      ts: new Date(now).toISOString(),
+      event: 'auth_failed',
+      transport: safeTransport,
+      method: typeof req?.method === 'string' ? req.method.slice(0, 16) : 'UNKNOWN',
+      pathname: safePathname,
+      authSource,
+      suppressedCount
+    };
+    try {
+      logger(`[GeminiWebBridge] auth_failed ${JSON.stringify(record)}`);
+    } catch {
+      // Logging failures must not break HTTP/WS error responses.
+    }
+  }
   const startedAt = Date.now();
 
   let extensionWs = null;
@@ -1416,7 +1534,8 @@ export function createBridgeDaemon(options = {}) {
                 chunksReceived: next.chunksReceived ?? 0,
                 elapsedMs: now - next.dispatchedAt,
                 lastChunkAgeMs: next.lastChunkAt === null ? null : now - next.lastChunkAt,
-                extensionHealthy: isExtensionHealthy()
+                extensionHealthy: isExtensionHealthy(),
+                ...(next.lastGate ? next.lastGate : {})
               }
             }
           )
@@ -1446,7 +1565,8 @@ export function createBridgeDaemon(options = {}) {
                 stage: 'ttl_reclaim',
                 accepted: Boolean(next.accepted),
                 elapsedMs: Date.now() - next.dispatchedAt,
-                extensionHealthy: isExtensionHealthy()
+                extensionHealthy: isExtensionHealthy(),
+                ...(next.lastGate ? next.lastGate : {})
               }
             }
           )
@@ -1694,10 +1814,22 @@ export function createBridgeDaemon(options = {}) {
             clearTimeout(activeRequest.acceptTimer);
             activeRequest.acceptTimer = null;
           }
-          activeRequest.chunksReceived = (activeRequest.chunksReceived ?? 0) + 1;
-          activeRequest.lastChunkAt = Date.now();
-          if (activeRequest.onChunk) {
-            activeRequest.onChunk(typeof msg.text === 'string' ? msg.text : '');
+          const gate = sanitizeCompletionGate(msg.diagnostics);
+          if (gate) {
+            activeRequest.lastGate = { ...(activeRequest.lastGate ?? {}), ...gate };
+          }
+          const chunkText = typeof msg.text === 'string' ? msg.text : '';
+          const isGateOnlyUpdate =
+            gate !== null &&
+            (chunkText.length === 0 ||
+              (activeRequest.chunksReceived > 0 && chunkText === activeRequest.lastChunkText));
+          if (!isGateOnlyUpdate) {
+            activeRequest.chunksReceived = (activeRequest.chunksReceived ?? 0) + 1;
+            activeRequest.lastChunkAt = Date.now();
+            activeRequest.lastChunkText = chunkText;
+            if (activeRequest.onChunk) {
+              activeRequest.onChunk(chunkText);
+            }
           }
         }
         return;
@@ -2080,6 +2212,7 @@ export function createBridgeDaemon(options = {}) {
     }
 
     if (!isAuthorized(req, urlObj)) {
+      logAuthFailed('http', req, urlObj, false);
       return sendJson(res, 401, {
         error: {
           message: 'Unauthorized: provide Authorization: Bearer <token> from ~/.gemini-web-bridge/auth.json',
@@ -2991,6 +3124,7 @@ export function createBridgeDaemon(options = {}) {
       protocols.find(p => p.startsWith('auth.')), 'auth.' + Buffer.from(authConfig.token).toString('hex')
     );
     if (!authenticated && !isAuthorized(req, urlObj)) {
+      logAuthFailed('ws', req, urlObj, true);
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;

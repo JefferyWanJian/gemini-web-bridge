@@ -1,5 +1,5 @@
 import type { AttachmentPayload, UploadTransferPayload } from './attachments';
-import { AttachmentStatus, BridgeErrorCode } from './types';
+import { AttachmentStatus, BridgeErrorCode, CompletionGateDiagnostics } from './types';
 
 export type DaemonToExtensionMessage =
   | {
@@ -56,6 +56,7 @@ export type ExtensionToDaemonMessage =
       requestId: string;
       taskId: string;
       text: string;
+      diagnostics?: CompletionGateDiagnostics;
     }
   | {
       type: 'TASK_CONVERSATION';

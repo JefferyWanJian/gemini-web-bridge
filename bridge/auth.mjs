@@ -1,5 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -21,12 +30,20 @@ export function ensureAuthConfig(options = {}) {
   const dir = getAuthDir(options.authDir);
   const filePath = getAuthFilePath(options.authDir);
 
+  let rawSaved = null;
   let saved = null;
+  let savedMode = null;
   if (existsSync(filePath)) {
     try {
-      saved = JSON.parse(readFileSync(filePath, 'utf8'));
+      rawSaved = readFileSync(filePath, 'utf8');
+      saved = JSON.parse(rawSaved);
     } catch {
       saved = null;
+    }
+    try {
+      savedMode = statSync(filePath).mode & 0o777;
+    } catch {
+      savedMode = null;
     }
   }
 
@@ -52,12 +69,34 @@ export function ensureAuthConfig(options = {}) {
   const config = { host, port, token };
 
   if (!options.ephemeral && !options.readOnly) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-    try {
-      chmodSync(filePath, 0o600);
-    } catch {
-      // ignore chmod failures on non-POSIX filesystems
+    const serialized = `${JSON.stringify(config, null, 2)}\n`;
+    if (rawSaved === serialized) {
+      if (savedMode !== 0o600) {
+        try {
+          chmodSync(filePath, 0o600);
+        } catch {
+          // ignore chmod failures on non-POSIX filesystems
+        }
+      }
+    } else {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+      try {
+        writeFileSync(tmpPath, serialized, { mode: 0o600 });
+        try {
+          chmodSync(tmpPath, 0o600);
+        } catch {
+          // ignore chmod failures on non-POSIX filesystems
+        }
+        renameSync(tmpPath, filePath);
+      } catch (err) {
+        try {
+          if (existsSync(tmpPath)) unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failures
+        }
+        throw err;
+      }
     }
   }
 

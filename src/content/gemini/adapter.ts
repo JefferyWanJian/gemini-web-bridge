@@ -1,5 +1,6 @@
 import {
   GEMINI_SELECTORS,
+  SelectorPair,
   canSafelyDismissOverlay,
   findModalCloseButton,
   findOpenModalOverlay,
@@ -8,14 +9,21 @@ import {
   queryAllStrict,
   queryStrict
 } from '../../shared/selectors';
-import { AttachmentStatus, BridgeErrorCode, LIMITS } from '../../shared/types';
+import {
+  AttachmentStatus,
+  BridgeErrorCode,
+  CompletionGateDiagnostics,
+  LIMITS,
+  MediaMatchSource
+} from '../../shared/types';
 import { AttachmentPayload, UploadTransferPayload } from '../../shared/attachments';
 import {
   AttachmentExtractionOptions,
+  classifyPendingMediaSource,
   extractAttachmentsDetailed,
   getAssistantResponseRoots,
   getVideoWaitState,
-  hasPendingMediaInResponse,
+  hasVideoDomInResponse,
   inspectAssistantResponseRoots,
   resolveAssistantResponseRoot
 } from './attachments';
@@ -62,7 +70,8 @@ export interface SendAndStreamOptions {
   route?: GeminiRoute;
   onConversation?: (id: string) => void;
   onModelDetected?: (modelLabel: string) => void;
-  onDelta: (cleanMarkdown: string) => void;
+  onDelta: (cleanMarkdown: string, gate?: CompletionGateDiagnostics) => void;
+  onGateUpdate?: (gate: CompletionGateDiagnostics) => void;
   onAttachments?: (attachments: AttachmentPayload[]) => void;
   onAttachmentStatus?: (status: AttachmentStatus) => void;
   onAttachmentError?: (message: string) => void;
@@ -108,8 +117,46 @@ function sanitizeRuntimeErrorMessage(err: unknown): string {
     .slice(0, 200);
 }
 
-const MEDIA_INTENT_RE =
-  /(?:生成.*(?:视频|图片|图像|动画|短片|插画|海报)|(?:generate|create|make|render)\s+(?:an?\s+|the\s+)?(?:video|clip|animation|image|picture|photo|illustration)|\bveo\b)/i;
+const RESPONSE_MESSAGE_ACTIONS_SELECTORS: SelectorPair = {
+  l1: [
+    'message-actions',
+    'button[aria-label*="Copy"]',
+    'button[aria-label*="复制"]'
+  ],
+  l2: [
+    '[role="toolbar"]',
+    'button[aria-label="答得好"], button[aria-label="Good response"]',
+    'button[aria-label="复制"], button[aria-label="Copy response"]'
+  ]
+};
+
+const SIBLING_ACTION_BAR_SELECTOR =
+  'message-actions, [role="toolbar"], button[aria-label="答得好"], button[aria-label="Good response"], button[aria-label="复制"], button[aria-label="Copy response"]';
+
+const MEDIA_PROSE_FOLLOW_ZH =
+  '(?!(?:行业|市场|模型|工具|技术|进展|动态|资讯|新闻|趋势|报告|分析|摘要|总结|简报|雷达|选题|列表|清单|对比|评测|教程|攻略|方案|脚本|文案|大纲|标题|评论|讨论|领域|赛道|平台|产品|功能|能力|生态|发展|前景|应用|案例|研究|论文|的(?:文字|文案|脚本|大纲|标题|总结|摘要|报告|分析|说明|指南|教程|方案|列表|清单)))';
+
+export const VIDEO_INTENT_RE = new RegExp(
+  `(?:(?:生成|制作|创作)(?:\\s*(?:[一二三四五六七八九十两几]|\\d+)\\s*[段条部个](?:\\s*\\d+(?:\\.\\d+)?\\s*(?:秒钟?|分钟|s|min)(?:\\s*的)?)?(?:\\s*[^\\s，,。！？；;、：:]{0,12}的|\\s*[^\\s，,。！？；;、：:]{0,6})?|\\s*\\d+(?:\\.\\d+)?\\s*(?:秒钟?|分钟|s|min)(?:\\s*的)?)?\\s*(?:短视频|视频|动画|短片|影片|动图)${MEDIA_PROSE_FOLLOW_ZH}|\\b(?:generate|create|make|render)\\s+(?:(?:an?|the|\\d+)\\s+)?(?:(?:\\w+\\s+){0,2})?(?:video|clip|animation)\\b(?!\\s+(?:industry|market|model|models|tool|tools|news|trend|trends|report|analysis|summary|radar|topic|topics|script|tutorial|review|comparison|platform|generator|generators|generation\\s+(?:news|trend|model|tool|report|landscape))))`,
+  'i'
+);
+
+export const IMAGE_INTENT_RE = new RegExp(
+  `(?:(?:生成|绘制|制作|创作|画)(?:\\s*(?:[一二三四五六七八九十两几]|\\d+)\\s*[张幅个套组][^\\n，,。！？；;、：:]{0,10})?\\s*(?:图片|图像|图标|插画|海报|照片|封面|头像|壁纸|画作|草图|配图)${MEDIA_PROSE_FOLLOW_ZH}|(?:生成|绘制|画)\\s*(?:[一二三四五六七八九十两几]|\\d+)\\s*[张幅][^\\n，,。！？；;、：:]{0,6}图(?![表文库书])|\\b(?:generate|create|make|render|draw)\\s+(?:(?:an?|the|\\d+)\\s+)?(?:(?:\\w+\\s+){0,2})?(?:image|picture|photo|illustration|poster|icon|diagram|wallpaper|avatar)\\b(?!\\s+(?:industry|market|model|models|tool|tools|news|trend|trends|report|analysis|summary|radar|topic|topics|tutorial|review|comparison|platform|generator|generators)))`,
+  'i'
+);
+
+export const MEDIA_INTENT_RE = new RegExp(
+  `(?:${VIDEO_INTENT_RE.source}|${IMAGE_INTENT_RE.source})`,
+  'i'
+);
+
+export function classifyPromptMediaIntent(prompt: string): 'video' | 'image' | 'none' {
+  if (!prompt) return 'none';
+  if (VIDEO_INTENT_RE.test(prompt)) return 'video';
+  if (IMAGE_INTENT_RE.test(prompt)) return 'image';
+  return 'none';
+}
 
 function computeDraftFingerprint(text: string): string {
   const normalized = normalizeComparableText(text);
@@ -452,13 +499,23 @@ export class GeminiAdapter {
     }
   }
 
+  private isPendingMediaForWait(root: HTMLElement, allowTextVideoWait: boolean): boolean {
+    const source = classifyPendingMediaSource(root);
+    if (source === 'none') return false;
+    if (source === 'video_state' && !allowTextVideoWait && !hasVideoDomInResponse(root)) {
+      return false;
+    }
+    return true;
+  }
+
   private async waitForMediaReadyIfNeeded(
     initialRoot: HTMLElement,
-    opts: SendAndStreamOptions
+    opts: SendAndStreamOptions,
+    allowTextVideoWait = false
   ): Promise<HTMLElement> {
     let currentRoot = initialRoot;
     await this.ensureOverlayClearedForNode(currentRoot, opts.signal);
-    if (!hasPendingMediaInResponse(currentRoot)) {
+    if (!this.isPendingMediaForWait(currentRoot, allowTextVideoWait)) {
       return currentRoot;
     }
     const timeoutMs = opts.mediaReadyTimeoutMs ?? LIMITS.MEDIA_READY_TIMEOUT_MS;
@@ -481,7 +538,7 @@ export class GeminiAdapter {
         }
       }
       await this.ensureOverlayClearedForNode(currentRoot, opts.signal);
-      if (!hasPendingMediaInResponse(currentRoot)) {
+      if (!this.isPendingMediaForWait(currentRoot, allowTextVideoWait)) {
         return currentRoot;
       }
     }
@@ -709,10 +766,82 @@ export class GeminiAdapter {
     return queryStrict(this.doc, GEMINI_SELECTORS.stopButton, { requireVisible: true }) !== null;
   }
 
-  private hasEndActionBar(baselineActionCount: number): boolean {
-    const hit = queryAllStrict(this.doc, GEMINI_SELECTORS.messageActions, { requireVisible: true });
-    const count = hit ? hit.elements.length : 0;
-    return count > baselineActionCount;
+  private hasRealDomMediaNodes(root: Element): boolean {
+    if (!root || root.nodeType !== 1) return false;
+    return Boolean(
+      root.querySelector(
+        'img[src], video, generated-image, generated-video, canvas-panel, canvas-document, canvas-output, generated-canvas, canvas-editor, [data-canvas-content], a[download]'
+      )
+    );
+  }
+
+  private isNewAssistantTurn(
+    msgs: HTMLElement[],
+    baselineMsgCount: number,
+    baselineLatestRoot: HTMLElement | null
+  ): boolean {
+    if (msgs.length > baselineMsgCount) return true;
+    const latest = msgs[msgs.length - 1];
+    if (!latest) return false;
+    const latestRoot = resolveAssistantResponseRoot(latest);
+    if (!baselineLatestRoot) return true;
+    if (latestRoot === baselineLatestRoot) return false;
+    if (!baselineLatestRoot.isConnected) return true;
+    return (
+      (baselineLatestRoot.compareDocumentPosition(latestRoot) &
+        Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    );
+  }
+
+  private hasEndActionBar(
+    baselineActionCount: number,
+    baselineLatestRoot: HTMLElement | null = null,
+    baselineMsgCount = 0
+  ): boolean {
+    const msgs = this.getAssistantMessages();
+    const latest = msgs[msgs.length - 1];
+    if (!latest) {
+      return false;
+    }
+    const latestRoot = resolveAssistantResponseRoot(latest);
+    if (
+      baselineLatestRoot &&
+      !this.isNewAssistantTurn(msgs, baselineMsgCount, baselineLatestRoot)
+    ) {
+      return false;
+    }
+    const scopedHit = queryAllStrict(latestRoot, RESPONSE_MESSAGE_ACTIONS_SELECTORS, {
+      requireVisible: true
+    });
+    if (scopedHit && scopedHit.elements.length > 0) {
+      return true;
+    }
+    // Check following siblings up to the next turn boundary (sibling action-bar layout).
+    let sibling = latestRoot.nextElementSibling;
+    while (sibling) {
+      if (
+        sibling.matches('model-response, user-query, [data-response-id], [data-message-author-role]')
+      ) {
+        break;
+      }
+      if (
+        isElementVisible(sibling) &&
+        (sibling.matches(SIBLING_ACTION_BAR_SELECTOR) ||
+          queryAllStrict(sibling, RESPONSE_MESSAGE_ACTIONS_SELECTORS, { requireVisible: true }) !==
+            null)
+      ) {
+        return true;
+      }
+      sibling = sibling.nextElementSibling;
+    }
+    // Safe fallback only when no baseline root existed and no scoped/sibling action bar matched.
+    if (!baselineLatestRoot && baselineActionCount === 0) {
+      const hit = queryAllStrict(this.doc, GEMINI_SELECTORS.messageActions, {
+        requireVisible: true
+      });
+      return (hit ? hit.elements.length : 0) > baselineActionCount;
+    }
+    return false;
   }
 
   private async waitForNewChatReady(hadMessages: boolean, signal: AbortSignal): Promise<void> {
@@ -824,7 +953,12 @@ export class GeminiAdapter {
     const getSendBtn = () =>
       queryStrict(this.doc, GEMINI_SELECTORS.sendButton, { requireVisible: true })?.element ?? null;
 
-    const baselineMsgCount = this.getAssistantMessages().length;
+    const baselineMsgs = this.getAssistantMessages();
+    const baselineMsgCount = baselineMsgs.length;
+    const baselineLatestEl = baselineMsgs[baselineMsgs.length - 1] ?? null;
+    const baselineLatestRoot = baselineLatestEl
+      ? resolveAssistantResponseRoot(baselineLatestEl)
+      : null;
     const baselineActionHit = queryAllStrict(this.doc, GEMINI_SELECTORS.messageActions, {
       requireVisible: true
     });
@@ -1123,7 +1257,9 @@ export class GeminiAdapter {
     const attachmentTimeoutMs =
       opts.attachmentTimeoutMs ?? LIMITS.ATTACHMENT_EXTRACTION_TIMEOUT_MS;
 
-    const promptIntendsMedia = MEDIA_INTENT_RE.test(prompt);
+    const promptMediaIntent = classifyPromptMediaIntent(prompt);
+    const promptIntendsMedia = promptMediaIntent !== 'none';
+    const promptIntendsVideo = promptMediaIntent === 'video';
     return new Promise<string>((resolve, reject) => {
       let lastText = '';
       let lastChangeAt = Date.now();
@@ -1134,6 +1270,65 @@ export class GeminiAdapter {
       let mediaSignature = '';
       let sawPendingVideo = false;
       let sawPendingMedia = false;
+      let sawPendingMediaSource: MediaMatchSource = 'none';
+      let lastGateSignature = '';
+
+      const resolveMediaMatchSource = (
+        root: HTMLElement | null,
+        videoState: CompletionGateDiagnostics['videoState'],
+        hasVideoDomNode: boolean
+      ): MediaMatchSource => {
+        if (root && (this.hasRealDomMediaNodes(root) || hasVideoDomNode)) {
+          return 'dom_node';
+        }
+        const pendingSource = root ? classifyPendingMediaSource(root) : 'none';
+        if (pendingSource === 'dom_node') {
+          return 'dom_node';
+        }
+        if (
+          sawPendingVideo ||
+          ((videoState === 'generating' || videoState === 'ready_pending') &&
+            (hasVideoDomNode || promptIntendsVideo))
+        ) {
+          return hasVideoDomNode ? 'dom_node' : 'video_state';
+        }
+        if (pendingSource === 'placeholder_text') {
+          return 'placeholder_text';
+        }
+        if (sawPendingMedia && sawPendingMediaSource !== 'none') {
+          return sawPendingMediaSource;
+        }
+        if (promptIntendsMedia) {
+          return 'prompt_intent';
+        }
+        return 'none';
+      };
+
+      const buildGate = (
+        phase: CompletionGateDiagnostics['phase'],
+        stopVisible: boolean,
+        actionBarPresent: boolean,
+        videoState: CompletionGateDiagnostics['videoState'],
+        mediaMatchSource: MediaMatchSource
+      ): CompletionGateDiagnostics => ({
+        phase,
+        stopVisible,
+        actionBarPresent,
+        videoState,
+        lastTextLength: lastText.length,
+        mediaMatchSource
+      });
+
+      const emitGateIfChanged = (gate: CompletionGateDiagnostics) => {
+        const sig = `${gate.phase}|${gate.stopVisible}|${gate.actionBarPresent}|${gate.videoState}|${gate.lastTextLength}|${gate.mediaMatchSource}`;
+        if (sig === lastGateSignature) return;
+        lastGateSignature = sig;
+        try {
+          opts.onGateUpdate?.(gate);
+        } catch {
+          // ignore callback failures
+        }
+      };
 
       const cleanup = () => {
         settled = true;
@@ -1206,10 +1401,11 @@ export class GeminiAdapter {
           );
           return;
         }
+        let pendingCleanedDelta: string | null = null;
         if (dirty) {
           dirty = false;
           const msgs = this.getAssistantMessages();
-          if (msgs.length > baselineMsgCount) {
+          if (this.isNewAssistantTurn(msgs, baselineMsgCount, baselineLatestRoot)) {
             const latest = msgs[msgs.length - 1];
             if (latest) {
               const cleaned = extractCleanMarkdown(latest);
@@ -1226,17 +1422,45 @@ export class GeminiAdapter {
                 lastChangeAt = now;
               }
               if (cleaned && textChanged) {
-                opts.onDelta(cleaned);
+                pendingCleanedDelta = cleaned;
               }
             }
           }
         }
 
+        const currentMsgs = this.getAssistantMessages();
+        const hasNewTurn = this.isNewAssistantTurn(currentMsgs, baselineMsgCount, baselineLatestRoot);
+        const currentLatest = hasNewTurn ? (currentMsgs[currentMsgs.length - 1] ?? null) : null;
+        const currentLatestRoot = currentLatest ? resolveAssistantResponseRoot(currentLatest) : null;
+        const currentVideoState = currentLatestRoot ? getVideoWaitState(currentLatestRoot) : 'none';
+        const currentHasVideoDom = currentLatestRoot ? hasVideoDomInResponse(currentLatestRoot) : false;
+        const currentActionBarPresent = this.hasEndActionBar(
+          baselineActionCount,
+          baselineLatestRoot,
+          baselineMsgCount
+        );
         const stopVisible = this.isStopButtonVisible();
-        if (
-          !responseStarted &&
-          (stopVisible || lastText.length > 0 || this.getAssistantMessages().length > baselineMsgCount)
-        ) {
+        const currentMediaSource = resolveMediaMatchSource(
+          currentLatestRoot,
+          currentVideoState,
+          currentHasVideoDom
+        );
+        const currentGate = buildGate(
+          'streaming',
+          stopVisible,
+          currentActionBarPresent,
+          currentVideoState,
+          currentMediaSource
+        );
+
+        if (pendingCleanedDelta !== null) {
+          lastGateSignature = `${currentGate.phase}|${currentGate.stopVisible}|${currentGate.actionBarPresent}|${currentGate.videoState}|${currentGate.lastTextLength}|${currentGate.mediaMatchSource}`;
+          opts.onDelta(pendingCleanedDelta, currentGate);
+        } else {
+          emitGateIfChanged(currentGate);
+        }
+
+        if (!responseStarted && (stopVisible || lastText.length > 0 || hasNewTurn)) {
           responseStarted = true;
         }
         if (!responseStarted && now - submittedAt >= pageResponseTimeoutMs) {
@@ -1248,11 +1472,14 @@ export class GeminiAdapter {
               {
                 elapsedMs: now - submittedAt,
                 responseStarted,
-                assistantDelta: this.getAssistantMessages().length - baselineMsgCount,
+                assistantDelta: currentMsgs.length - baselineMsgCount,
                 lastTextLength: lastText.length,
-                hasMedia: mediaSignature.length > 0,
+                hasMedia: currentLatestRoot ? this.hasRealDomMediaNodes(currentLatestRoot) : false,
                 stopVisible,
-                actionBarPresent: this.hasEndActionBar(baselineActionCount)
+                actionBarPresent: currentActionBarPresent,
+                videoState: currentVideoState,
+                phase: 'streaming',
+                mediaMatchSource: currentMediaSource
               }
             )
           );
@@ -1270,29 +1497,45 @@ export class GeminiAdapter {
         const stopGoneLongEnough = now - stopAbsentSince >= stableMs;
         const hasResponseContent = lastText.length > 0 || mediaSignature.length > 0;
         const contentStableLongEnough = hasResponseContent && now - lastChangeAt >= stableMs;
-        const actionBarPresent = this.hasEndActionBar(baselineActionCount);
+        const actionBarPresent = currentActionBarPresent;
 
         if (stopGoneLongEnough && contentStableLongEnough && actionBarPresent) {
-          const msgs = this.getAssistantMessages();
-          const latest = msgs[msgs.length - 1];
-          const videoState = latest ? getVideoWaitState(resolveAssistantResponseRoot(latest)) : 'none';
+          const msgs = currentMsgs;
+          const latest = currentLatest;
+          const videoState = currentVideoState;
+          const hasVideoDomNode = currentHasVideoDom;
           const videoBudgetMs =
             typeof opts.taskTimeoutMs === 'number' &&
             Number.isFinite(opts.taskTimeoutMs) &&
             opts.taskTimeoutMs > 0
               ? opts.taskTimeoutMs
               : LIMITS.STANDARD_TIMEOUT_MS;
-          const videoWaitPending = videoState === 'generating' || videoState === 'ready_pending';
+          const videoWaitPending =
+            (videoState === 'generating' || videoState === 'ready_pending') &&
+            (hasVideoDomNode || promptIntendsVideo);
           if (videoWaitPending) {
             sawPendingVideo = true;
             sawPendingMedia = true;
+            sawPendingMediaSource = hasVideoDomNode ? 'dom_node' : 'video_state';
           }
           if (videoWaitPending && now - submittedAt < videoBudgetMs) {
             // Keep waiting within the task timeout budget for async Veo video
             // rendering instead of exiting after the 2.5s text-stability window.
+            emitGateIfChanged(
+              buildGate(
+                'streaming',
+                stopVisible,
+                actionBarPresent,
+                videoState,
+                hasVideoDomNode ? 'dom_node' : 'video_state'
+              )
+            );
             return;
           }
           const skipMediaReadyWait = videoWaitPending;
+          emitGateIfChanged(
+            buildGate('extracting', stopVisible, actionBarPresent, videoState, currentMediaSource)
+          );
           cleanup();
           let attachmentSettled = false;
           const finish = (
@@ -1348,8 +1591,16 @@ export class GeminiAdapter {
           }
           const responseRoot = resolveAssistantResponseRoot(latest);
           const responseIndex = msgs.length - 1;
-          if (hasPendingMediaInResponse(responseRoot)) {
+          const initialPendingSource = classifyPendingMediaSource(responseRoot);
+          if (
+            initialPendingSource === 'dom_node' ||
+            initialPendingSource === 'placeholder_text' ||
+            (initialPendingSource === 'video_state' && (hasVideoDomNode || promptIntendsVideo))
+          ) {
             sawPendingMedia = true;
+            if (sawPendingMediaSource === 'none') {
+              sawPendingMediaSource = initialPendingSource;
+            }
           }
           void (async () => {
             let targetRoot = responseRoot;
@@ -1357,7 +1608,11 @@ export class GeminiAdapter {
               if (skipMediaReadyWait) {
                 await this.ensureOverlayClearedForNode(targetRoot, opts.signal);
               } else {
-                targetRoot = await this.waitForMediaReadyIfNeeded(responseRoot, opts);
+                targetRoot = await this.waitForMediaReadyIfNeeded(
+                  responseRoot,
+                  opts,
+                  promptIntendsVideo
+                );
               }
             } catch (err) {
               if (err instanceof GeminiAdapterError && err.code === 'CANCELLED') {
@@ -1371,7 +1626,9 @@ export class GeminiAdapter {
             }
             const effectiveAttachmentTimeoutMs =
               opts.attachmentTimeoutMs ??
-              (sawPendingVideo || videoState !== 'none' || targetRoot.querySelector('video')
+              (sawPendingVideo ||
+              hasVideoDomInResponse(targetRoot) ||
+              (videoState !== 'none' && promptIntendsVideo)
                 ? LIMITS.VIDEO_EXTRACTION_TIMEOUT_MS
                 : attachmentTimeoutMs);
             const onAttachmentAbort = () => {
@@ -1402,13 +1659,13 @@ export class GeminiAdapter {
                 reject(new GeminiAdapterError('CANCELLED', '任务已取消'));
                 return;
               }
-              const mediaDetected =
-                sawPendingMedia ||
-                sawPendingVideo ||
-                videoState !== 'none' ||
-                mediaSignature.length > 0 ||
-                hasPendingMediaInResponse(targetRoot) ||
-                promptIntendsMedia;
+              const targetHasVideoDom = hasVideoDomInResponse(targetRoot);
+              const finalMediaMatchSource = resolveMediaMatchSource(
+                targetRoot,
+                getVideoWaitState(targetRoot),
+                targetHasVideoDom
+              );
+              const mediaDetected = finalMediaMatchSource !== 'none';
               let status: AttachmentStatus;
               if (extracted.attachments.length > 0) {
                 status = extracted.failures.length > 0 || extracted.attachmentError ? 'partial' : 'ok';
@@ -1424,9 +1681,13 @@ export class GeminiAdapter {
               if (extracted.attachmentError) {
                 reportAttachmentError(extracted.attachmentError);
               } else if (status === 'pending') {
-                reportAttachmentError('媒体仍在生成或未就绪（等待超时），已保留文本回复');
+                reportAttachmentError(
+                  `媒体仍在生成或未就绪（等待超时，mediaMatchSource=${finalMediaMatchSource}），已保留文本回复`
+                );
               } else if (status === 'missing') {
-                reportAttachmentError('检测到媒体生成语境或节点但未提取到附件');
+                reportAttachmentError(
+                  `检测到媒体生成语境或节点但未提取到附件（mediaMatchSource=${finalMediaMatchSource}）`
+                );
               }
               finish(extracted.attachments, status);
             } catch (err) {

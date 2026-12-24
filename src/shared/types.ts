@@ -37,6 +37,22 @@ export type AttachmentStatus =
   | 'missing'
   | 'none';
 
+export type MediaMatchSource =
+  | 'prompt_intent'
+  | 'placeholder_text'
+  | 'dom_node'
+  | 'video_state'
+  | 'none';
+
+export interface CompletionGateDiagnostics {
+  phase: 'streaming' | 'extracting';
+  stopVisible: boolean;
+  actionBarPresent: boolean;
+  videoState: 'none' | 'generating' | 'ready_pending' | 'ready';
+  lastTextLength: number;
+  mediaMatchSource: MediaMatchSource;
+}
+
 export type BridgeErrorCode =
   | 'MODEL_SWITCH_UNSUPPORTED'
   | 'MODEL_SWITCH_FAILED'
@@ -197,7 +213,11 @@ export type BridgeCommand =
     }
   | {
       type: 'GEMINI_CHUNK';
-      payload: { taskId: string; text: string };
+      payload: {
+        taskId: string;
+        text: string;
+        diagnostics?: CompletionGateDiagnostics;
+      };
     }
   | {
       type: 'GEMINI_DONE';

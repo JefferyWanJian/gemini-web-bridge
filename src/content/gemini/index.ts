@@ -1,5 +1,10 @@
 import { AttachmentPayload } from '../../shared/attachments';
-import { AttachmentStatus, BridgeCommand, LIMITS } from '../../shared/types';
+import {
+  AttachmentStatus,
+  BridgeCommand,
+  CompletionGateDiagnostics,
+  LIMITS
+} from '../../shared/types';
 import { GeminiAdapter, GeminiAdapterError } from './adapter';
 import { GeminiTaskOutcome, GeminiTaskTracker } from './task-tracker';
 
@@ -96,6 +101,7 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
   let lastSentAt = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let latestBuffered = '';
+  let latestGate: CompletionGateDiagnostics | undefined;
   let latestAttachments: AttachmentPayload[] = [];
   let latestAttachmentStatus: AttachmentStatus | undefined;
   let latestAttachmentError = '';
@@ -110,13 +116,17 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       clearTimeout(pendingTimer);
       pendingTimer = null;
     }
-    if (!latestBuffered || controller.signal.aborted) {
+    if ((!latestBuffered && !latestGate) || controller.signal.aborted) {
       return;
     }
     lastSentAt = Date.now();
     const cmd: BridgeCommand = {
       type: 'GEMINI_CHUNK',
-      payload: { taskId, text: latestBuffered }
+      payload: {
+        taskId,
+        text: latestBuffered,
+        ...(latestGate ? { diagnostics: latestGate } : {})
+      }
     };
     void chrome.runtime.sendMessage(cmd).catch(() => undefined);
   };
@@ -149,8 +159,24 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       onAttachmentError: (message) => {
         latestAttachmentError = message;
       },
-      onDelta: (text) => {
+      onDelta: (text, gate) => {
         latestBuffered = text;
+        if (gate) {
+          latestGate = gate;
+        }
+        const elapsed = Date.now() - lastSentAt;
+        if (elapsed >= LIMITS.SNAPSHOT_THROTTLE_MS) {
+          flushChunk();
+        } else if (!pendingTimer) {
+          pendingTimer = setTimeout(flushChunk, LIMITS.SNAPSHOT_THROTTLE_MS - elapsed);
+        }
+      },
+      onGateUpdate: (gate) => {
+        latestGate = gate;
+        if (gate.phase === 'extracting') {
+          flushChunk();
+          return;
+        }
         const elapsed = Date.now() - lastSentAt;
         if (elapsed >= LIMITS.SNAPSHOT_THROTTLE_MS) {
           flushChunk();

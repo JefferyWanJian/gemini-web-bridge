@@ -505,8 +505,14 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
         if (!active || sender.tab?.id !== active.geminiTabId) {
           return { ok: false, error: 'Untrusted Gemini sender tab' };
         }
-        await store.publishChunk(message.payload.taskId, message.payload.text);
-        localBridge.notifyChunk(message.payload.taskId, message.payload.text);
+        if (message.payload.text) {
+          await store.publishChunk(message.payload.taskId, message.payload.text);
+        }
+        localBridge.notifyChunk(
+          message.payload.taskId,
+          message.payload.text,
+          message.payload.diagnostics
+        );
         return { ok: true };
       }
 

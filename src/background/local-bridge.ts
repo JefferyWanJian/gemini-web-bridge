@@ -9,6 +9,7 @@ import type { AttachmentPayload, UploadTransferPayload } from '../shared/attachm
 import {
   AttachmentStatus,
   BridgeErrorCode,
+  CompletionGateDiagnostics,
   DEFAULT_LOCAL_BRIDGE_CONFIG,
   LOCAL_BRIDGE_ALARM_NAME,
   LOCAL_BRIDGE_CONFIG_KEY,
@@ -457,10 +458,16 @@ export class LocalBridgeClient {
     return requestId;
   }
 
-  notifyChunk(taskId: string, text: string): void {
+  notifyChunk(taskId: string, text: string, diagnostics?: CompletionGateDiagnostics): void {
     const requestId = this.taskToRequest.get(taskId);
     if (!requestId) return;
-    this.send({ type: 'TASK_CHUNK', requestId, taskId, text });
+    this.send({
+      type: 'TASK_CHUNK',
+      requestId,
+      taskId,
+      text,
+      ...(diagnostics ? { diagnostics } : {})
+    });
   }
 
   ownsTask(taskId: string): boolean {

@@ -18,6 +18,7 @@ import {
   isHiddenByAriaOnly,
   queryAllStrict
 } from '../../shared/selectors';
+import type { MediaMatchSource } from '../../shared/types';
 
 export interface AttachmentFetchHeaders {
   get(name: string): string | null;
@@ -146,11 +147,11 @@ const DOWNLOAD_RE = /(?:download|下载|导出|export|另存为|save\s+as)/i;
 const ICON_RE = /(?:avatar|logo|icon|favicon|emoji|spinner|badge)/i;
 const GENERATED_IMAGE_CONTAINER_SELECTOR =
   'generated-image, [data-test-id*="generated-image" i], .image-generation-placeholder, .generated-image-container';
-const MEDIA_PLACEHOLDER_TEXT_RE =
-  /(?:准备就绪|正在生成(?:图片|图像)?|图片.*(?:生成|加载)|已生成(?:图片|图像)|\b(?:generating|generated)\b|\bcreating\s+(?:your\s+|an?\s+)?image\b|\bimage\s+(?:is\s+)?(?:ready|loading)\b)/i;
-const VIDEO_GENERATING_TEXT_RE =
-  /(?:正在生成视频|视频.*(?:正在生成|生成中|可能需要几分钟)|\bgenerating\s+(?:a\s+|your\s+)?video\b|\bcreating\s+(?:a\s+|your\s+)?video\b|\bvideo\b.*\bmay\s+take\s+a\s+few\s+minutes\b)/i;
-const VIDEO_READY_TEXT_RE =
+export const MEDIA_PLACEHOLDER_TEXT_RE =
+  /(?:(?:图片|图像|插画|海报|视频|动画|短片)(?:已)?准备就绪|正在生成(?:您的|你的|一张|一段|一条)?(?:图片|图像|插画|海报|视频|动画|短片)|(?:图片|图像|视频)(?:正在)?(?:生成中|加载中)|已生成(?:您的|你的|一张|一段|一条)?(?:图片|图像|插画|海报|视频|动画|短片)|\b(?:generating|creating|rendering)\s+(?:(?:your|an?|the)\s+)?(?:image|picture|photo|illustration|poster|video|clip|animation)\b|\b(?:your\s+)?(?:image|picture|photo|video|clip|animation)\s+(?:has\s+been\s+)?generated\b|\b(?:your\s+)?(?:image|picture|photo|video|clip|animation)\s+(?:is\s+)?(?:ready|loading|generating)\b)/i;
+export const VIDEO_GENERATING_TEXT_RE =
+  /(?:正在生成(?:您的|你的|一段|一条)?视频|视频(?:正在生成|生成中|仍在生成|可能需要几分钟)|\b(?:generating|creating|rendering)\s+(?:(?:a|your|the)\s+)?video\b|\byour\s+video\s+may\s+take\s+a\s+few\s+minutes\b|\bvideo\s+(?:generation\s+)?may\s+take\s+a\s+few\s+minutes\b)/i;
+export const VIDEO_READY_TEXT_RE =
   /(?:你的视频已准备就绪|视频已准备就绪|视频准备就绪|\byour\s+video\s+is\s+ready\b|\bvideo\s+is\s+ready\b)/i;
 const VIDEO_DOWNLOAD_BUTTON_RE = /(?:下载视频|download\s+video)/i;
 const DOWNLOAD_FILENAME_RE =
@@ -406,9 +407,31 @@ export function hasPendingVideoInResponse(responseRoot: Element): boolean {
   return state === 'generating' || state === 'ready_pending';
 }
 
-export function hasPendingMediaInResponse(responseRoot: Element): boolean {
+export function hasVideoDomInResponse(responseRoot: Element): boolean {
   if (!responseRoot || responseRoot.nodeType !== 1) return false;
   if (isInsideUserArea(responseRoot)) return false;
+
+  let found = false;
+  responseRoot.querySelectorAll('video, generated-video').forEach((node) => {
+    if (found || isInsideUserArea(node) || isInsideChrome(node) || isHidden(node)) return;
+    found = true;
+  });
+  if (found) return true;
+
+  responseRoot
+    .querySelectorAll('button, [role="button"], download-button, [data-download-url]')
+    .forEach((btn) => {
+      if (found || isInsideUserArea(btn) || isHidden(btn)) return;
+      if (isVideoDownloadButtonElement(btn)) {
+        found = true;
+      }
+    });
+  return found;
+}
+
+export function classifyPendingMediaSource(responseRoot: Element): MediaMatchSource {
+  if (!responseRoot || responseRoot.nodeType !== 1) return 'none';
+  if (isInsideUserArea(responseRoot)) return 'none';
 
   let readyImageCount = 0;
   let pendingImageCount = 0;
@@ -430,23 +453,29 @@ export function hasPendingMediaInResponse(responseRoot: Element): boolean {
     }
   });
 
-  if (pendingImageCount > 0) return true;
+  if (pendingImageCount > 0) return 'dom_node';
 
   const videoState = getVideoWaitState(responseRoot);
-  if (videoState === 'generating' || videoState === 'ready_pending') return true;
-  if (videoState === 'ready') return false;
+  if (videoState === 'generating' || videoState === 'ready_pending') {
+    return hasVideoDomInResponse(responseRoot) ? 'dom_node' : 'video_state';
+  }
+  if (videoState === 'ready') return 'none';
 
-  if (readyImageCount > 0) return false;
+  if (readyImageCount > 0) return 'none';
 
   if (responseRoot.querySelector(GENERATED_IMAGE_CONTAINER_SELECTOR)) {
-    return true;
+    return 'dom_node';
   }
 
   const text = (responseRoot.textContent ?? '').trim();
   if (text && MEDIA_PLACEHOLDER_TEXT_RE.test(text)) {
-    return true;
+    return 'placeholder_text';
   }
-  return false;
+  return 'none';
+}
+
+export function hasPendingMediaInResponse(responseRoot: Element): boolean {
+  return classifyPendingMediaSource(responseRoot) !== 'none';
 }
 
 function scanVideos(root: Element, failures: AttachmentCandidateFailure[]): Candidate[] {
