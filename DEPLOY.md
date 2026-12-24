@@ -78,6 +78,47 @@ curl -sS "http://127.0.0.1:18765/v1/jobs?limit=20" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+### 弹性与运维可观测性增量（仅 daemon + MCP）
+
+本次增量同样 **不改动 Chrome 扩展协议与 `dist/`**，保持全局 FIFO 串行、固定对话隔离与 **严禁自动重试/重发**。
+
+#### 1. `bridge.needs_attention` / `bridge.recovered` 运维事件
+
+`events.json` 中除原有 `job.*` 事件外，新增两类严格白名单事件（仍参与 `cursor`/`since`/`410 CURSOR_EXPIRED`，并立即唤醒长轮询 `GET /v1/events/wait`）：
+
+- 允许字段（严格白名单，绝不含 prompt、回复、Token、Cookie、带查询参数 URL 或本地路径）：
+  `cursor`, `eventId`, `eventType` (`"bridge.needs_attention" | "bridge.recovered"`), `reasonCode`, `severity` (`"warning" | "error" | "info"`), `source` (`"extension" | "gemini" | "conversation" | "breaker"`), `jobId`, `channel`, `taskName`, `timestamp`。
+- 覆盖 `reasonCode`：
+  - `EXTENSION_DISCONNECTED` / `EXTENSION_STALE`（`source: "extension"`，`warning`）：在活跃 `GET /v1/events/wait`（`timeout > 0`）中做防抖（默认 `15s`）且 fail-open 检测（`timeout=0` 探测跳过）；断连带默认 `3s` 宽限期，重连时仅发送一次 `bridge.recovered`。
+  - `AUTH_REQUIRED` / `GEMINI_BLOCKED`（`source: "gemini"`，`error`）与 `GEMINI_RATE_LIMITED`（`source: "gemini"`，`warning`）：后续任意任务成功（含迟到 `TASK_DONE`）后发送一次 `bridge.recovered`。
+  - `CONVERSATION_PENDING`（`source: "conversation"`，`warning`）：默认对话路由后续成功解析并完成后发送一次 `bridge.recovered`。
+  - `CIRCUIT_OPEN`（`source: "breaker"`，`warning`）：熔断器恢复放行后发送一次 `bridge.recovered`。
+- **跨重启去重**：`events.json` 新增有界 `activeAttention` 映射（上限 32 项），按 `source + reasonCode` 持久去重；即使旧事件已被裁剪或 daemon 重启，未恢复前不会重复告警。
+
+#### 2. 显式 `delivery` 投递语义（`"not_sent" | "unknown" | "sent"`）
+
+任务记录（`jobs.json`）、任务事件（`events.json`）、异步/原生错误响应与 MCP 错误返回均显式携带 `delivery`（历史记录缺失时为 `null`，不影响向后兼容）：
+
+| `delivery` | 含义与判定规则 | 上游处理建议 |
+| --- | --- | --- |
+| `"not_sent"` | 确定**未**提交至 Gemini Web（鉴权/参数校验/`SECRET_DETECTED`/`CIRCUIT_OPEN`/`BRIDGE_BUSY`/派发前断连或过期/路由未映射或 `CONVERSATION_PENDING`/排队阶段取消或重启/经源码证实提交前中止的扩展错误码，如 `AUTH_REQUIRED`、`GEMINI_BLOCKED`、`DRAFT_PRESENT`、`PAGE_BUSY`、`INPUT_NOT_READY`、`TAB_SLEEPING`、`CONVERSATION_HISTORY_MISSING`、`CONVERSATION_MISMATCH`（派发前）、`CONVERSATION_NOT_FOUND`、`CONVERSATION_NAVIGATION_FAILED`、`CONVERSATION_SWITCH_TIMEOUT`、`MODEL_SWITCH_FAILED`、`INJECT_VERIFY_FAILED`、`UPLOAD_*`） | 仅在人工或业务策略确认后可重新发起 |
+| `"unknown"` | 已派发或**可能**已派发但未获终态确认（`started`、`TIMEOUT`、`EXTENSION_NO_ACK`、`PAGE_UNRESPONSIVE`、`GEMINI_RATE_LIMITED`、`POST_SUBMIT_VERIFY_FAILED`、在途断连/过期/取消、重启时处于 `started` 的任务等，保守归入此类） | **严禁自动重试**，须先人工核对网页或等待迟到 `TASK_DONE` 补落盘 |
+| `"sent"` | 正常完成（`done`）或迟到结果补落盘（`lateResult: true`） | 正常消费结果 |
+
+#### 3. 可选提交熔断器（默认关闭）
+
+- 环境变量 / `createBridgeDaemon` 选项（默认 `null`，即关闭，不影响正常使用）：
+  - `GEMINI_BRIDGE_MAX_JOBS_PER_HOUR` / `maxJobsPerHour`：全局滚动窗口上限
+  - `GEMINI_BRIDGE_MAX_JOBS_PER_SOURCE_PER_HOUR` / `maxJobsPerSourcePerHour`：按来源（`channel`，缺省为 `"default"`）滚动窗口上限
+  - `GEMINI_BRIDGE_BREAKER_WINDOW_MS` / `breakerWindowMs`：窗口毫秒数（默认 `3600000`，即 1 小时）
+- 保护范围：`POST /v1/jobs`（幂等命中仍直接返回 `202 deduplicated: true`，不扣配额）与 `POST /bridge/ask`；`/v1/chat/completions` 当前保持不受该熔断器拦截以免改变既有 OpenAI 兼容客户端行为。
+- 触发时返回 HTTP `429`、`code: "CIRCUIT_OPEN"`、`delivery: "not_sent"`、`Retry-After` 响应头以及 `scope`/`limit`/`count`/`windowMs`/`retryAfterMs`/`retryAfterSec`，并去重发出 `bridge.needs_attention`（`reasonCode: "CIRCUIT_OPEN"`）。
+
+#### 4. 仅鉴权可见的令牌指纹（`authTokenFingerprint`）
+
+- 仅在 **已鉴权** 的 `GET /v1/bridge/status`（及对应 MCP 工具 `gemini_bridge_status`）中返回 `authTokenFingerprint`（`SHA-256(token)` 前 8 位小写十六进制），同时返回 `circuitBreaker` 与 `activeAttention`。
+- 未鉴权的 `GET /health` **绝不** 暴露 `authTokenFingerprint`、原始 Token、完整哈希、熔断器状态或活动告警详情。
+
 ### 发布与秒级回滚
 
 - **切换**：保留 `~/Library/Application Support/GeminiWebBridge/release-e2cc3e5a6cec3254` 目录不动。新建 `release-<new-hash>` 快照部署新版 `bridge/`（`dist/` 与原扩展保持不变），在空闲窗口将 `local.orca.gemini-web-bridge` LaunchAgent 指向新快照并重启，核验 `/health` 与一次异步 `POST /v1/jobs` + `GET /v1/events/wait`。

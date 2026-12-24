@@ -224,9 +224,13 @@ export function createMcpHandler(config, options = {}) {
 
     if (name === 'gemini_bridge_status') {
       const health = await fetchJson(`${baseUrl}/health`, {}, fetchImpl);
-      const probe = await fetchJson(`${baseUrl}/v1/models`, {
-        headers: { Authorization: `Bearer ${authConfig.token}` }
-      }, fetchImpl);
+      const bridgeStatus = await fetchJson(
+        `${baseUrl}/v1/bridge/status`,
+        {
+          headers: { Authorization: `Bearer ${authConfig.token}` }
+        },
+        fetchImpl
+      );
       return {
         content: [
           {
@@ -234,9 +238,18 @@ export function createMcpHandler(config, options = {}) {
             text: JSON.stringify(
               {
                 ...health.data,
-                authenticated: probe.ok,
-                authHttpStatus: probe.status,
-                ready: Boolean(health.data?.extensionConnected && probe.ok),
+                authenticated: bridgeStatus.ok,
+                authHttpStatus: bridgeStatus.status,
+                ready: Boolean(health.data?.extensionConnected && bridgeStatus.ok),
+                ...(bridgeStatus.ok && typeof bridgeStatus.data?.authTokenFingerprint === 'string'
+                  ? { authTokenFingerprint: bridgeStatus.data.authTokenFingerprint }
+                  : {}),
+                ...(bridgeStatus.ok && bridgeStatus.data?.circuitBreaker !== undefined
+                  ? { circuitBreaker: bridgeStatus.data.circuitBreaker }
+                  : {}),
+                ...(bridgeStatus.ok && Array.isArray(bridgeStatus.data?.activeAttention)
+                  ? { activeAttention: bridgeStatus.data.activeAttention }
+                  : {}),
                 authFilePath: authConfig.authFilePath
               },
               null,
@@ -278,14 +291,21 @@ export function createMcpHandler(config, options = {}) {
       );
 
       if (!res.ok || !res.data?.ok) {
+        const delivery =
+          res.data?.delivery === 'not_sent' ||
+          res.data?.delivery === 'unknown' ||
+          res.data?.delivery === 'sent'
+            ? res.data.delivery
+            : undefined;
         return {
           isError: true,
           content: [
             {
               type: 'text',
-              text: `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+              text: `GeminiWebBridge error (${res.data?.code || res.status}${delivery ? `, delivery=${delivery}` : ''}): ${res.data?.error || 'Unknown error'}`
             }
-          ]
+          ],
+          ...(delivery ? { structuredContent: { code: res.data?.code || String(res.status), delivery, error: res.data?.error || 'Unknown error' } } : {})
         };
       }
 
@@ -372,17 +392,26 @@ export function createMcpHandler(config, options = {}) {
         fetchImpl
       );
       if (!res.ok) {
+        const delivery =
+          res.data?.delivery === 'not_sent' ||
+          res.data?.delivery === 'unknown' ||
+          res.data?.delivery === 'sent'
+            ? res.data.delivery
+            : undefined;
         return {
           isError: true,
           content: [
             {
               type: 'text',
-              text: `GeminiWebBridge error (${res.data?.code || res.status}): ${res.data?.error || 'Unknown error'}`
+              text: `GeminiWebBridge error (${res.data?.code || res.status}${delivery ? `, delivery=${delivery}` : ''}): ${res.data?.error || 'Unknown error'}`
             }
           ],
           structuredContent: {
             code: res.data?.code || String(res.status),
-            error: res.data?.error || 'Unknown error'
+            error: res.data?.error || 'Unknown error',
+            ...(delivery ? { delivery } : {}),
+            ...(res.data?.retryAfterSec !== undefined ? { retryAfterSec: res.data.retryAfterSec } : {}),
+            ...(res.data?.retryAfterMs !== undefined ? { retryAfterMs: res.data.retryAfterMs } : {})
           }
         };
       }

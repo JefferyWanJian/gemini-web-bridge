@@ -11,6 +11,7 @@ export const DEFAULT_MAX_RETURN_EVENTS = 50;
 export const MAX_RETURN_EVENTS = 100;
 export const MAX_WAIT_SECONDS = 55;
 const DEFAULT_MAX_DEDUP_KEYS = 1000;
+const MAX_ACTIVE_ATTENTION_ENTRIES = 32;
 const EVENT_STORE_VERSION = 1;
 
 const CONVERSATION_ID_RE = /^[a-f0-9]{16}$/;
@@ -18,6 +19,21 @@ const SAFE_REASON_RE = /^[a-z0-9_:-]{1,64}$/i;
 const SAFE_DOWNLOAD_PATH_RE = /^\/attachments\/att_[a-zA-Z0-9]{6,64}(?:\/[^?#\s]*)?$/;
 const ALLOWED_KINDS = new Set(['image', 'video', 'file', 'canvas']);
 const ALLOWED_STATUSES = new Set(['queued', 'started', 'done', 'failed', 'timed_out']);
+export const ALLOWED_DELIVERIES = new Set(['not_sent', 'unknown', 'sent']);
+export const ATTENTION_EVENT_TYPES = new Set(['bridge.needs_attention', 'bridge.recovered']);
+export const ATTENTION_REASON_CODES = new Set([
+  'EXTENSION_DISCONNECTED',
+  'EXTENSION_STALE',
+  'AUTH_REQUIRED',
+  'GEMINI_BLOCKED',
+  'GEMINI_RATE_LIMITED',
+  'CONVERSATION_PENDING',
+  'CIRCUIT_OPEN'
+]);
+export const ATTENTION_SEVERITIES = new Set(['warning', 'error', 'info']);
+export const ATTENTION_SOURCES = new Set(['extension', 'gemini', 'conversation', 'breaker']);
+const ATTENTION_FORBIDDEN_RE =
+  /(?:https?|blob|data|file):|[?#]|\\|^\s*\/|\bBearer\s|\b(?:token|cookie|secret|api[_-]?key|password|auth)\s*[:=]|\bsk-[A-Za-z0-9_-]{8,}|\bAIza[0-9A-Za-z_-]{10,}|\/(?:Users|home|tmp|var|etc)\//i;
 
 export function writeFileAtomic0600(filePath, content) {
   const dir = dirname(filePath);
@@ -96,6 +112,68 @@ export function sanitizeStatus(value) {
   return typeof value === 'string' && ALLOWED_STATUSES.has(value) ? value : null;
 }
 
+export function sanitizeDelivery(value) {
+  return typeof value === 'string' && ALLOWED_DELIVERIES.has(value) ? value : null;
+}
+
+export function sanitizeAttentionLabel(value, maxChars = 128) {
+  const label = sanitizeShortLabel(value, maxChars);
+  if (!label) return null;
+  if (label.includes('/') || ATTENTION_FORBIDDEN_RE.test(label) || /^[A-Za-z]:/.test(label)) {
+    return null;
+  }
+  return label;
+}
+
+function isAttentionEventType(eventType) {
+  return typeof eventType === 'string' && ATTENTION_EVENT_TYPES.has(eventType);
+}
+
+function sanitizeAttentionEvent(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Number.isInteger(raw.cursor) || raw.cursor < 1) return null;
+  if (typeof raw.eventId !== 'string' || !raw.eventId) return null;
+  if (!isAttentionEventType(raw.eventType)) return null;
+  if (typeof raw.timestamp !== 'string' || !raw.timestamp) return null;
+  if (typeof raw.reasonCode !== 'string' || !ATTENTION_REASON_CODES.has(raw.reasonCode)) return null;
+  if (typeof raw.severity !== 'string' || !ATTENTION_SEVERITIES.has(raw.severity)) return null;
+  if (typeof raw.source !== 'string' || !ATTENTION_SOURCES.has(raw.source)) return null;
+
+  return Object.freeze({
+    cursor: raw.cursor,
+    eventId: raw.eventId,
+    eventType: raw.eventType,
+    reasonCode: raw.reasonCode,
+    severity: raw.severity,
+    source: raw.source,
+    jobId: sanitizeAttentionLabel(raw.jobId, 80),
+    channel: sanitizeAttentionLabel(raw.channel, 64),
+    taskName: sanitizeAttentionLabel(raw.taskName, 128),
+    timestamp: raw.timestamp
+  });
+}
+
+function attentionDedupKey(source, reasonCode) {
+  return `${source}:${reasonCode}`;
+}
+
+function sanitizeActiveAttentionEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.source !== 'string' || !ATTENTION_SOURCES.has(raw.source)) return null;
+  if (typeof raw.reasonCode !== 'string' || !ATTENTION_REASON_CODES.has(raw.reasonCode)) return null;
+  if (typeof raw.severity !== 'string' || !ATTENTION_SEVERITIES.has(raw.severity)) return null;
+  if (typeof raw.since !== 'string' || toTimestampMs(raw.since) === null) return null;
+  return Object.freeze({
+    source: raw.source,
+    reasonCode: raw.reasonCode,
+    severity: raw.severity,
+    jobId: sanitizeAttentionLabel(raw.jobId, 80),
+    channel: sanitizeAttentionLabel(raw.channel, 64),
+    taskName: sanitizeAttentionLabel(raw.taskName, 128),
+    since: raw.since
+  });
+}
+
 /**
  * Strict whitelist projection for attachment metadata stored in events.json /
  * jobs.json and returned by async APIs. Never retains base64, raw bytes,
@@ -156,11 +234,15 @@ function terminalDedupKey(jobId, status) {
 
 function sanitizeEvent(raw, maxPreviewChars) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (isAttentionEventType(raw.eventType)) {
+    return sanitizeAttentionEvent(raw);
+  }
   if (!Number.isInteger(raw.cursor) || raw.cursor < 1) return null;
   if (typeof raw.eventId !== 'string' || !raw.eventId) return null;
   if (typeof raw.timestamp !== 'string' || !raw.timestamp) return null;
 
   const attachments = sanitizeAttachmentMetadata(raw.attachments);
+  const delivery = sanitizeDelivery(raw.delivery);
   const event = {
     cursor: raw.cursor,
     eventId: raw.eventId,
@@ -171,6 +253,7 @@ function sanitizeEvent(raw, maxPreviewChars) {
     taskName: sanitizeShortLabel(raw.taskName, 128),
     channel: sanitizeShortLabel(raw.channel, 64),
     status: sanitizeStatus(raw.status),
+    delivery,
     errorCode: sanitizeShortLabel(raw.errorCode, 64),
     errorMessage: sanitizeSafeText(raw.errorMessage, DEFAULT_MAX_ERROR_CHARS),
     textPreview: truncatePreview(raw.textPreview, maxPreviewChars),
@@ -237,6 +320,7 @@ export function createEventBus(options = {}) {
   let latestCursor = 0;
   let minCursor = 1;
   let events = [];
+  let activeAttention = new Map();
   const waiters = new Set();
   const terminalByJob = new Map();
   const terminalKeys = new Set();
@@ -311,10 +395,12 @@ export function createEventBus(options = {}) {
 
   function persistState(state) {
     if (!eventsPath) return;
+    const attentionMap = state.activeAttention instanceof Map ? state.activeAttention : activeAttention;
     const payload = {
       version: EVENT_STORE_VERSION,
       latestCursor: state.latestCursor,
       minCursor: state.minCursor,
+      activeAttention: Object.fromEntries(attentionMap),
       events: state.events
     };
     writeFileAtomic0600(eventsPath, `${JSON.stringify(payload, null, 2)}\n`);
@@ -346,6 +432,7 @@ export function createEventBus(options = {}) {
     latestCursor = 0;
     minCursor = 1;
     events = [];
+    activeAttention = new Map();
     terminalByJob.clear();
     terminalKeys.clear();
 
@@ -368,6 +455,16 @@ export function createEventBus(options = {}) {
 
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.events)) {
       throw new Error('Invalid event store schema');
+    }
+
+    const loadedAttention = new Map();
+    if (parsed.activeAttention && typeof parsed.activeAttention === 'object' && !Array.isArray(parsed.activeAttention)) {
+      for (const value of Object.values(parsed.activeAttention)) {
+        const cleanEntry = sanitizeActiveAttentionEntry(value);
+        if (!cleanEntry) continue;
+        loadedAttention.set(attentionDedupKey(cleanEntry.source, cleanEntry.reasonCode), cleanEntry);
+        if (loadedAttention.size >= MAX_ACTIVE_ATTENTION_ENTRIES) break;
+      }
     }
 
     const loadedEvents = [];
@@ -396,10 +493,11 @@ export function createEventBus(options = {}) {
     events = pruned.events;
     latestCursor = pruned.latestCursor;
     minCursor = pruned.minCursor;
+    activeAttention = loadedAttention;
     rebuildIndexes();
 
     if (pruned.changed) {
-      persistState({ events, latestCursor, minCursor });
+      persistState({ events, latestCursor, minCursor, activeAttention });
     }
   }
 
@@ -433,6 +531,13 @@ export function createEventBus(options = {}) {
     };
   }
 
+  function notifyWaiters(event) {
+    const activeWaiters = [...waiters];
+    for (const waiter of activeWaiters) {
+      waiter.onEvent(event);
+    }
+  }
+
   function publish({
     eventType,
     jobId = null,
@@ -441,6 +546,7 @@ export function createEventBus(options = {}) {
     taskName = null,
     channel = null,
     status = null,
+    delivery = null,
     errorCode = null,
     errorMessage = null,
     textPreview = null,
@@ -472,6 +578,7 @@ export function createEventBus(options = {}) {
       taskName,
       channel,
       status: cleanStatus,
+      delivery: sanitizeDelivery(delivery),
       errorCode,
       errorMessage,
       textPreview,
@@ -487,19 +594,147 @@ export function createEventBus(options = {}) {
     const nextState = computePrunedState([...events, event], nextCursor, minCursor, nowDate.getTime());
 
     // Terminal-first durability: persist atomically BEFORE updating memory or waking waiters.
-    persistState(nextState);
+    persistState({ ...nextState, activeAttention });
 
     latestCursor = nextState.latestCursor;
     minCursor = nextState.minCursor;
     events = nextState.events;
     rebuildIndexes();
 
-    const activeWaiters = [...waiters];
-    for (const waiter of activeWaiters) {
-      waiter.onEvent(event);
-    }
+    notifyWaiters(event);
 
     return event;
+  }
+
+  function publishAttention({
+    reasonCode,
+    severity = 'warning',
+    source,
+    jobId = null,
+    channel = null,
+    taskName = null
+  } = {}) {
+    if (!ATTENTION_REASON_CODES.has(reasonCode)) return null;
+    if (!ATTENTION_SEVERITIES.has(severity)) return null;
+    if (!ATTENTION_SOURCES.has(source)) return null;
+
+    const key = attentionDedupKey(source, reasonCode);
+    if (activeAttention.has(key)) return null;
+
+    const nowDate = currentNowDate();
+    const timestamp = nowDate.toISOString();
+    const nextCursor = latestCursor + 1;
+    const event = sanitizeAttentionEvent({
+      cursor: nextCursor,
+      eventId: `evt_${randomBytes(8).toString('hex')}`,
+      eventType: 'bridge.needs_attention',
+      reasonCode,
+      severity,
+      source,
+      jobId,
+      channel,
+      taskName,
+      timestamp
+    });
+    if (!event) return null;
+
+    const nextActive = new Map(activeAttention);
+    if (nextActive.size >= MAX_ACTIVE_ATTENTION_ENTRIES) {
+      const oldestKey = nextActive.keys().next().value;
+      if (oldestKey !== undefined) nextActive.delete(oldestKey);
+    }
+    nextActive.set(
+      key,
+      Object.freeze({
+        source: event.source,
+        reasonCode: event.reasonCode,
+        severity: event.severity,
+        jobId: event.jobId,
+        channel: event.channel,
+        taskName: event.taskName,
+        since: timestamp
+      })
+    );
+
+    const nextState = computePrunedState([...events, event], nextCursor, minCursor, nowDate.getTime());
+    persistState({ ...nextState, activeAttention: nextActive });
+
+    latestCursor = nextState.latestCursor;
+    minCursor = nextState.minCursor;
+    events = nextState.events;
+    activeAttention = nextActive;
+    rebuildIndexes();
+
+    notifyWaiters(event);
+    return event;
+  }
+
+  function resolveAttention({
+    source,
+    reasonCode = null,
+    severity = 'info',
+    jobId = null,
+    channel = null,
+    taskName = null
+  } = {}) {
+    if (!ATTENTION_SOURCES.has(source)) return [];
+    if (reasonCode !== null && !ATTENTION_REASON_CODES.has(reasonCode)) return [];
+    if (!ATTENTION_SEVERITIES.has(severity)) return [];
+
+    const matchedKeys = [];
+    if (reasonCode !== null) {
+      const key = attentionDedupKey(source, reasonCode);
+      if (activeAttention.has(key)) matchedKeys.push(key);
+    } else {
+      for (const [key, entry] of activeAttention) {
+        if (entry.source === source) matchedKeys.push(key);
+      }
+    }
+    if (matchedKeys.length === 0) return [];
+
+    const nowDate = currentNowDate();
+    const timestamp = nowDate.toISOString();
+    const nextActive = new Map(activeAttention);
+    const appended = [];
+    let nextCursor = latestCursor;
+
+    for (const key of matchedKeys) {
+      const entry = nextActive.get(key);
+      if (!entry) continue;
+      nextActive.delete(key);
+      nextCursor += 1;
+      const evt = sanitizeAttentionEvent({
+        cursor: nextCursor,
+        eventId: `evt_${randomBytes(8).toString('hex')}`,
+        eventType: 'bridge.recovered',
+        reasonCode: entry.reasonCode,
+        severity,
+        source: entry.source,
+        jobId: jobId ?? null,
+        channel: channel ?? entry.channel ?? null,
+        taskName: taskName ?? entry.taskName ?? null,
+        timestamp
+      });
+      if (evt) appended.push(evt);
+    }
+
+    if (appended.length === 0) return [];
+
+    const nextState = computePrunedState([...events, ...appended], nextCursor, minCursor, nowDate.getTime());
+    persistState({ ...nextState, activeAttention: nextActive });
+
+    latestCursor = nextState.latestCursor;
+    minCursor = nextState.minCursor;
+    events = nextState.events;
+    activeAttention = nextActive;
+    rebuildIndexes();
+
+    notifyWaiters(appended[appended.length - 1]);
+    return appended;
+  }
+
+  function getActiveAttention() {
+    return [...activeAttention.values()];
   }
 
   function getEventsSince(since = 0, limit = DEFAULT_MAX_RETURN_EVENTS) {
@@ -515,7 +750,8 @@ export function createEventBus(options = {}) {
     since = 0,
     timeoutMs = 25_000,
     limit = DEFAULT_MAX_RETURN_EVENTS,
-    signal
+    signal,
+    onWaitStart
   } = {}) {
     applyPrune();
     const safeSince = Number.isInteger(since) && since >= 0 ? since : 0;
@@ -527,7 +763,7 @@ export function createEventBus(options = {}) {
       return Promise.resolve(formatWaitResponse({ matched: immediate, timedOut: false }));
     }
     if (signal?.aborted || timeoutMs <= 0) {
-      return Promise.resolve(formatWaitResponse({ matched: [], timedOut: timeoutMs <= 0 ? false : false }));
+      return Promise.resolve(formatWaitResponse({ matched: [], timedOut: false }));
     }
 
     return new Promise((resolve, reject) => {
@@ -583,9 +819,18 @@ export function createEventBus(options = {}) {
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      timer = setTimeout(() => {
-        finish(formatWaitResponse({ matched: [], timedOut: true }));
-      }, timeoutMs);
+      if (typeof onWaitStart === 'function') {
+        try {
+          onWaitStart();
+        } catch {
+          // Fail-open: never break long-poll waits because of background health checks.
+        }
+      }
+      if (!settled) {
+        timer = setTimeout(() => {
+          finish(formatWaitResponse({ matched: [], timedOut: true }));
+        }, timeoutMs);
+      }
     });
   }
 
@@ -600,6 +845,9 @@ export function createEventBus(options = {}) {
     eventsPath,
     load,
     publish,
+    publishAttention,
+    resolveAttention,
+    getActiveAttention,
     getLatestCursor: () => latestCursor,
     getMinCursor: () => minCursor,
     getEventsSince,

@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs';
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
 import { persistPublicBaseUrlFromEnv, resolvePublicBaseUrl } from './bridge-config.mjs';
+import { createCircuitBreaker } from './circuit-breaker.mjs';
 import {
   createEventBus,
   DEFAULT_MAX_RETURN_EVENTS,
@@ -13,6 +14,7 @@ import {
   MAX_WAIT_SECONDS,
   sanitizeAttachmentMetadata,
   sanitizeConversationId,
+  sanitizeDelivery,
   sanitizeSafeText,
   sanitizeShortLabel
 } from './event-bus.mjs';
@@ -50,6 +52,8 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 25;
+const DEFAULT_ATTENTION_CHECK_DEBOUNCE_MS = 15_000;
+const DEFAULT_EXTENSION_DISCONNECT_GRACE_MS = 3_000;
 const LATE_RESULT_TTL_MS = 30 * 60_000;
 const LATE_RESULT_MAX_ENTRIES = 100;
 const JOB_ID_RE = /^job_[a-f0-9]{16}$|^req_[a-zA-Z0-9_-]{6,64}$/;
@@ -61,6 +65,67 @@ const LATE_RESULT_ELIGIBLE_CODES = new Set([
   'EXTENSION_DISCONNECTED',
   'EXTENSION_STALE'
 ]);
+const GEMINI_ATTENTION_CODES = new Set([
+  'AUTH_REQUIRED',
+  'GEMINI_BLOCKED',
+  'GEMINI_RATE_LIMITED'
+]);
+// Conservative allowlist of error codes proven to abort BEFORE Gemini Web submit.
+// Ambiguous/post-submit codes (e.g. TIMEOUT, EXTENSION_NO_ACK, PAGE_UNRESPONSIVE,
+// GEMINI_RATE_LIMITED, POST_SUBMIT_VERIFY_FAILED) intentionally resolve to "unknown".
+const PRE_SUBMIT_ERROR_CODES = new Set([
+  'INVALID_PROMPT',
+  'INVALID_JSON',
+  'INVALID_IDEMPOTENCY_KEY',
+  'INVALID_ACCOUNT',
+  'INVALID_CONVERSATION',
+  'INVALID_TASK_NAME',
+  'INVALID_UPLOAD_FILE',
+  'SECRET_DETECTED',
+  'CIRCUIT_OPEN',
+  'BRIDGE_BUSY',
+  'CONVERSATION_ACCOUNT_MISMATCH',
+  'CONVERSATION_ROUTE_CONFLICT',
+  'CONVERSATION_UNMAPPED',
+  'CONVERSATION_PENDING',
+  'CONVERSATION_CONFIG_ERROR',
+  'CONVERSATION_PROTOCOL_REQUIRED',
+  'MODEL_REQUIRES_CONVERSATION',
+  'MODEL_SWITCH_UNSUPPORTED',
+  'MODEL_SWITCH_FAILED',
+  'UPLOAD_NOT_FOUND',
+  'UPLOAD_EXPIRED',
+  'UPLOAD_LIMIT_EXCEEDED',
+  'UPLOAD_NOT_SUPPORTED',
+  'UPLOAD_FAILED',
+  'UPLOAD_TIMEOUT',
+  'AUTH_REQUIRED',
+  'GEMINI_BLOCKED',
+  'DRAFT_PRESENT',
+  'PAGE_BUSY',
+  'INPUT_NOT_READY',
+  'TAB_SLEEPING',
+  'CONVERSATION_HISTORY_MISSING',
+  'CONVERSATION_MISMATCH',
+  'CONVERSATION_NOT_FOUND',
+  'CONVERSATION_NAVIGATION_FAILED',
+  'CONVERSATION_SWITCH_TIMEOUT',
+  'INJECT_VERIFY_FAILED'
+]);
+
+function resolveFailureDelivery(code, { dispatched = false, explicit = null } = {}) {
+  const cleanExplicit = sanitizeDelivery(explicit);
+  if (cleanExplicit) return cleanExplicit;
+  if (!dispatched) return 'not_sent';
+  if (typeof code === 'string' && PRE_SUBMIT_ERROR_CODES.has(code)) {
+    return 'not_sent';
+  }
+  return 'unknown';
+}
+
+function isDefaultConversationRoute(route) {
+  return Boolean(route && !route.id && !route.fresh && (!route.name || route.name === 'Muse 通用'));
+}
 
 const VIDEO_PROMPT_RE =
   /(?:生成.*(?:视频|动画|短片)|(?:generate|create|make|render)\s+(?:an?\s+|the\s+)?(?:video|clip|animation)|\bveo\b)/i;
@@ -364,6 +429,10 @@ export function createBridgeDaemon(options = {}) {
   let supportsModelSwitch = false;
   let supportsFileUpload = false;
   const authConfig = ensureAuthConfig(options);
+  const authTokenFingerprint = createHash('sha256')
+    .update(String(authConfig.token || ''))
+    .digest('hex')
+    .slice(0, 8);
   const attachmentStore = new AttachmentStore({
     outputDir: options.outputDir,
     maxFileBytes: options.maxAttachmentBytes,
@@ -399,9 +468,56 @@ export function createBridgeDaemon(options = {}) {
     }
     return Date.now();
   };
+  const circuitBreaker = createCircuitBreaker({
+    maxJobsPerHour: options.maxJobsPerHour,
+    maxJobsPerSourcePerHour: options.maxJobsPerSourcePerHour,
+    windowMs: options.breakerWindowMs,
+    now: nowMsFn
+  });
+  const attentionCheckDebounceMs =
+    typeof options.attentionCheckDebounceMs === 'number' &&
+    Number.isFinite(options.attentionCheckDebounceMs) &&
+    options.attentionCheckDebounceMs >= 0
+      ? options.attentionCheckDebounceMs
+      : DEFAULT_ATTENTION_CHECK_DEBOUNCE_MS;
+  const extensionDisconnectGraceMs =
+    typeof options.extensionDisconnectGraceMs === 'number' &&
+    Number.isFinite(options.extensionDisconnectGraceMs) &&
+    options.extensionDisconnectGraceMs >= 0
+      ? options.extensionDisconnectGraceMs
+      : DEFAULT_EXTENSION_DISCONNECT_GRACE_MS;
+
+  let stopping = false;
+  let extensionUnhealthySinceMs = nowMsFn();
+  let lastExtensionAttentionCheckAt = null;
+  let extensionDisconnectGraceTimer = null;
+
+  function clearExtensionDisconnectGraceTimer() {
+    if (extensionDisconnectGraceTimer !== null) {
+      clearTimeout(extensionDisconnectGraceTimer);
+      extensionDisconnectGraceTimer = null;
+    }
+  }
+
+  function emitAttentionSafe(params) {
+    try {
+      return eventBus.publishAttention(params);
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveAttentionSafe(params) {
+    try {
+      return eventBus.resolveAttention(params);
+    } catch {
+      return [];
+    }
+  }
 
   // Startup recovery: never auto-resubmit unfinished jobs to Gemini.
   for (const pending of jobStore.listUnfinished()) {
+    const delivery = pending.status === 'started' ? 'unknown' : 'not_sent';
     const restartMsg = '守护进程已重启，未决任务已安全收敛且未自动重发，请人工核对网页后再决定';
     const evt = eventBus.publish({
       eventType: 'job.failed',
@@ -411,12 +527,14 @@ export function createBridgeDaemon(options = {}) {
       taskName: pending.taskName,
       channel: pending.channel,
       status: 'failed',
+      delivery,
       errorCode: 'DAEMON_RESTARTED',
       errorMessage: restartMsg,
       terminal: true
     });
     jobStore.update(pending.jobId, {
       status: 'failed',
+      delivery,
       errorCode: 'DAEMON_RESTARTED',
       errorMessage: restartMsg,
       terminalCursor: evt?.cursor ?? pending.terminalCursor ?? null
@@ -595,6 +713,7 @@ export function createBridgeDaemon(options = {}) {
         taskName,
         channel,
         status: 'done',
+        delivery: 'sent',
         errorCode: null,
         errorMessage: null,
         textPreview: finalText,
@@ -605,6 +724,7 @@ export function createBridgeDaemon(options = {}) {
       });
       jobStore.update(entry.jobId, {
         status: 'done',
+        delivery: 'sent',
         taskId,
         conversationId,
         replyPreview: finalText,
@@ -620,6 +740,13 @@ export function createBridgeDaemon(options = {}) {
 
     const err = outcome.error;
     const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
+    const delivery = resolveFailureDelivery(code, {
+      dispatched: Boolean(entry.dispatchedAt),
+      explicit: err?.delivery ?? null
+    });
+    if (err && typeof err === 'object' && !err.delivery) {
+      err.delivery = delivery;
+    }
     const isTimeout =
       code === 'TIMEOUT' ||
       code === 'EXTENSION_NO_ACK' ||
@@ -635,12 +762,14 @@ export function createBridgeDaemon(options = {}) {
       taskName,
       channel,
       status: terminalStatus,
+      delivery,
       errorCode: code,
       errorMessage,
       terminal: true
     });
     jobStore.update(entry.jobId, {
       status: terminalStatus,
+      delivery,
       taskId,
       conversationId,
       errorCode: code,
@@ -650,6 +779,9 @@ export function createBridgeDaemon(options = {}) {
   }
 
   function failQueuedEntry(item, err) {
+    if (err && typeof err === 'object' && !err.delivery) {
+      err.delivery = 'not_sent';
+    }
     if (item?.jobId) {
       try {
         publishAndUpdateJobTerminal(item, { ok: false, error: err });
@@ -724,6 +856,7 @@ export function createBridgeDaemon(options = {}) {
             taskName: candidate.taskName,
             channel: candidate.channel,
             status: 'done',
+            delivery: 'sent',
             errorCode: null,
             errorMessage: null,
             textPreview: finalText,
@@ -749,6 +882,7 @@ export function createBridgeDaemon(options = {}) {
             taskId: taskId || existing?.taskId || null,
             conversationId: resolvedConversationId || existing?.conversationId || null,
             status: 'done',
+            delivery: 'sent',
             errorCode: null,
             errorMessage: null,
             replyPreview: finalText,
@@ -760,6 +894,13 @@ export function createBridgeDaemon(options = {}) {
             updatedAt: nowIso
           });
           removeLateResultCandidate(candidate);
+          resolveAttentionSafe({
+            source: 'gemini',
+            severity: 'info',
+            jobId: candidate.jobId,
+            channel: candidate.channel,
+            taskName: candidate.taskName
+          });
           try {
             logger(
               `[GeminiWebBridge] late_result_captured ${JSON.stringify({
@@ -802,6 +943,7 @@ export function createBridgeDaemon(options = {}) {
     }
     const taskId = typeof msg.taskId === 'string' && msg.taskId ? msg.taskId : candidate.taskId;
     const errorMessage = sanitizeSafeText(msg.message || code);
+    const delivery = resolveFailureDelivery(code, { dispatched: true });
     const nowIso = new Date(nowMsFn()).toISOString();
     try {
       const evt = eventBus.publish({
@@ -812,6 +954,7 @@ export function createBridgeDaemon(options = {}) {
         taskName: candidate.taskName,
         channel: candidate.channel,
         status: 'failed',
+        delivery,
         errorCode: code,
         errorMessage,
         lateResult: true,
@@ -832,6 +975,7 @@ export function createBridgeDaemon(options = {}) {
         taskId: taskId || existing?.taskId || null,
         conversationId: candidate.conversationId || existing?.conversationId || null,
         status: 'failed',
+        delivery,
         errorCode: code,
         errorMessage,
         lateResult: true,
@@ -839,6 +983,16 @@ export function createBridgeDaemon(options = {}) {
         updatedAt: nowIso
       });
       removeLateResultCandidate(candidate);
+      if (GEMINI_ATTENTION_CODES.has(code)) {
+        emitAttentionSafe({
+          reasonCode: code,
+          severity: code === 'GEMINI_RATE_LIMITED' ? 'warning' : 'error',
+          source: 'gemini',
+          jobId: candidate.jobId,
+          channel: candidate.channel,
+          taskName: candidate.taskName
+        });
+      }
     } catch {
       // Leave candidate un-finalized if persistence fails.
     }
@@ -898,10 +1052,34 @@ export function createBridgeDaemon(options = {}) {
       if (current.jobId) {
         publishAndUpdateJobTerminal(current, outcome);
       }
+      resolveAttentionSafe({
+        source: 'gemini',
+        severity: 'info',
+        jobId: current.jobId ?? null,
+        channel: sanitizeShortLabel(current.channel, 64),
+        taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
+      });
+      if (isDefaultConversationRoute(current.route)) {
+        resolveAttentionSafe({
+          source: 'conversation',
+          reasonCode: 'CONVERSATION_PENDING',
+          severity: 'info',
+          jobId: current.jobId ?? null,
+          channel: sanitizeShortLabel(current.channel, 64),
+          taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
+        });
+      }
       current.resolve(outcome);
     } else {
       const err = outcome.error;
       const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
+      const delivery = resolveFailureDelivery(code, {
+        dispatched: Boolean(current.dispatchedAt),
+        explicit: err?.delivery ?? null
+      });
+      if (err && typeof err === 'object' && !err.delivery) {
+        err.delivery = delivery;
+      }
       const httpStatus = Number.isInteger(err?.statusCode) ? err.statusCode : mapTaskErrorStatus(code);
       const diagnostics = sanitizeDiagnosticsForLog(err?.diagnostics);
       const record = {
@@ -911,6 +1089,7 @@ export function createBridgeDaemon(options = {}) {
         taskId: typeof current.taskId === 'string' ? current.taskId : null,
         route: sanitizeRouteForLog(current),
         code,
+        delivery,
         httpStatus,
         ...(diagnostics ? { diagnostics } : {})
       };
@@ -921,6 +1100,25 @@ export function createBridgeDaemon(options = {}) {
       }
       if (current.jobId) {
         publishAndUpdateJobTerminal(current, outcome);
+      }
+      if (GEMINI_ATTENTION_CODES.has(code)) {
+        emitAttentionSafe({
+          reasonCode: code,
+          severity: code === 'GEMINI_RATE_LIMITED' ? 'warning' : 'error',
+          source: 'gemini',
+          jobId: current.jobId ?? null,
+          channel: sanitizeShortLabel(current.channel, 64),
+          taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
+        });
+      } else if (code === 'CONVERSATION_PENDING') {
+        emitAttentionSafe({
+          reasonCode: 'CONVERSATION_PENDING',
+          severity: 'warning',
+          source: 'conversation',
+          jobId: current.jobId ?? null,
+          channel: sanitizeShortLabel(current.channel, 64),
+          taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
+        });
       }
       registerLateResultCandidate(current, code);
       current.reject(err);
@@ -970,6 +1168,44 @@ export function createBridgeDaemon(options = {}) {
     return null;
   }
 
+  function handleExtensionAttentionCheck({ reasonOverride = null, bypassDebounce = false } = {}) {
+    if (stopping) return;
+    const now = nowMsFn();
+    const availability = getExtensionAvailabilityError(Date.now());
+    if (!availability) {
+      clearExtensionDisconnectGraceTimer();
+      extensionUnhealthySinceMs = null;
+      resolveAttentionSafe({ source: 'extension', severity: 'info' });
+      return;
+    }
+    if (extensionUnhealthySinceMs === null) {
+      extensionUnhealthySinceMs = now;
+    }
+    if (!bypassDebounce && extensionDisconnectGraceTimer !== null) {
+      return;
+    }
+    if (!bypassDebounce && now - extensionUnhealthySinceMs < extensionDisconnectGraceMs) {
+      return;
+    }
+    if (
+      !bypassDebounce &&
+      lastExtensionAttentionCheckAt !== null &&
+      now - lastExtensionAttentionCheckAt < attentionCheckDebounceMs
+    ) {
+      return;
+    }
+    lastExtensionAttentionCheckAt = now;
+    const reasonCode =
+      reasonOverride === 'EXTENSION_STALE' || reasonOverride === 'EXTENSION_DISCONNECTED'
+        ? reasonOverride
+        : availability.code;
+    emitAttentionSafe({
+      reasonCode,
+      severity: 'warning',
+      source: 'extension'
+    });
+  }
+
   function handleExtensionSocketClose(ws, closeCode, reasonText) {
     if (extensionWs !== ws) return;
     const override = socketCloseReasons.get(ws);
@@ -991,6 +1227,19 @@ export function createBridgeDaemon(options = {}) {
           code: info.code
         })
       });
+    }
+    if (!stopping && info.code !== 'SHUTDOWN' && !info.replaced) {
+      extensionUnhealthySinceMs = nowMsFn();
+      clearExtensionDisconnectGraceTimer();
+      if (extensionDisconnectGraceMs === 0) {
+        handleExtensionAttentionCheck({ reasonOverride: info.code, bypassDebounce: true });
+      } else {
+        extensionDisconnectGraceTimer = setTimeout(() => {
+          extensionDisconnectGraceTimer = null;
+          handleExtensionAttentionCheck({ reasonOverride: info.code, bypassDebounce: true });
+        }, extensionDisconnectGraceMs);
+        extensionDisconnectGraceTimer.unref?.();
+      }
     }
   }
 
@@ -1104,10 +1353,12 @@ export function createBridgeDaemon(options = {}) {
         taskName: sanitizeShortLabel(next.taskName ?? next.route?.name, 128),
         channel: sanitizeShortLabel(next.channel, 64),
         status: 'started',
+        delivery: 'unknown',
         terminal: false
       });
       jobStore.update(next.jobId, {
         status: 'started',
+        delivery: 'unknown',
         conversationId: boundConversationId
       });
     }
@@ -1478,6 +1729,9 @@ export function createBridgeDaemon(options = {}) {
         try {
           conversations.observe(activeRequest.binding, msg.conversationId);
         } catch (error) {
+          if (error && typeof error === 'object' && activeRequest.dispatchedAt && !error.delivery) {
+            error.delivery = 'unknown';
+          }
           finishActiveRequest({ ok: false, error });
           return;
         }
@@ -1840,11 +2094,14 @@ export function createBridgeDaemon(options = {}) {
       return sendJson(res, 200, {
         ok: true,
         serverVersion: SERVER_VERSION,
+        authTokenFingerprint,
         extensionConnected: isExtensionHealthy(now),
         extensionHealthy: isExtensionHealthy(now),
         extensionStale: isExtensionTransportOpen() && !isExtensionHealthy(now),
         extensionVersion,
         extensionLastError: extensionLastError?.code ?? null,
+        activeAttention: eventBus.getActiveAttention(),
+        circuitBreaker: circuitBreaker.getStatus(),
         lockState: getLockState(now)
       });
     }
@@ -1971,12 +2228,41 @@ export function createBridgeDaemon(options = {}) {
       });
     }
 
+    function enforceCircuitBreaker({ source, channel = null, taskName = null } = {}) {
+      const decision = circuitBreaker.checkAndRecord({ source });
+      if (!decision.allowed) {
+        emitAttentionSafe({
+          reasonCode: 'CIRCUIT_OPEN',
+          severity: 'warning',
+          source: 'breaker',
+          channel,
+          taskName
+        });
+        return decision;
+      }
+      if (decision.recovered) {
+        resolveAttentionSafe({
+          source: 'breaker',
+          reasonCode: 'CIRCUIT_OPEN',
+          severity: 'info',
+          channel,
+          taskName
+        });
+      }
+      return decision;
+    }
+
     if (req.method === 'POST' && pathname === '/v1/jobs') {
       try {
         const body = await readJsonBody(req);
         const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
         if (!prompt) {
-          return sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'prompt is required' });
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_PROMPT',
+            delivery: 'not_sent',
+            error: 'prompt is required'
+          });
         }
         if (!body.allow_secrets) {
           const scan = detectSensitiveSecret(prompt);
@@ -1984,6 +2270,7 @@ export function createBridgeDaemon(options = {}) {
             return sendJson(res, 400, {
               ok: false,
               code: 'SECRET_DETECTED',
+              delivery: 'not_sent',
               error: `检测到疑似敏感凭据（${scan.reason}），已拦截发送。如确认安全可传 allow_secrets: true。`
             });
           }
@@ -1996,6 +2283,7 @@ export function createBridgeDaemon(options = {}) {
             return sendJson(res, 400, {
               ok: false,
               code: 'INVALID_IDEMPOTENCY_KEY',
+              delivery: 'not_sent',
               error: 'idempotency_key must be a string'
             });
           }
@@ -2004,6 +2292,7 @@ export function createBridgeDaemon(options = {}) {
             return sendJson(res, 400, {
               ok: false,
               code: 'INVALID_IDEMPOTENCY_KEY',
+              delivery: 'not_sent',
               error: 'idempotency_key is invalid or too long'
             });
           }
@@ -2016,6 +2305,7 @@ export function createBridgeDaemon(options = {}) {
             return sendJson(res, 202, {
               jobId: existing.jobId,
               status: existing.status,
+              delivery: existing.delivery ?? null,
               cursor: existing.terminalCursor ?? existing.cursor ?? eventBus.getLatestCursor(),
               next_cursor: eventBus.getLatestCursor(),
               deduplicated: true
@@ -2027,6 +2317,7 @@ export function createBridgeDaemon(options = {}) {
           return sendJson(res, 400, {
             ok: false,
             code: 'CONVERSATION_ROUTE_CONFLICT',
+            delivery: 'not_sent',
             error: 'task_name and task conflict'
           });
         }
@@ -2038,6 +2329,7 @@ export function createBridgeDaemon(options = {}) {
           return sendJson(res, 400, {
             ok: false,
             code: 'INVALID_ACCOUNT',
+            delivery: 'not_sent',
             error: 'account_index and account conflict'
           });
         }
@@ -2045,6 +2337,7 @@ export function createBridgeDaemon(options = {}) {
           return sendJson(res, 400, {
             ok: false,
             code: 'INVALID_UPLOAD_FILE',
+            delivery: 'not_sent',
             error: 'Provide either upload_ids or file_ids, not both'
           });
         }
@@ -2081,8 +2374,34 @@ export function createBridgeDaemon(options = {}) {
           return sendJson(res, availability.statusCode, {
             ok: false,
             code: availability.code,
+            delivery: 'not_sent',
             error: message
           });
+        }
+
+        const breakerDecision = enforceCircuitBreaker({
+          source: channel,
+          channel,
+          taskName
+        });
+        if (!breakerDecision.allowed) {
+          return sendJson(
+            res,
+            429,
+            {
+              ok: false,
+              code: 'CIRCUIT_OPEN',
+              delivery: 'not_sent',
+              error: `Submission circuit breaker is open (${breakerDecision.scope} limit reached)`,
+              scope: breakerDecision.scope,
+              limit: breakerDecision.limit,
+              count: breakerDecision.count,
+              windowMs: breakerDecision.windowMs,
+              retryAfterMs: breakerDecision.retryAfterMs,
+              retryAfterSec: breakerDecision.retryAfterSec
+            },
+            { 'Retry-After': String(breakerDecision.retryAfterSec) }
+          );
         }
 
         const jobId = `job_${randomBytes(8).toString('hex')}`;
@@ -2097,6 +2416,7 @@ export function createBridgeDaemon(options = {}) {
           taskName,
           channel,
           status: 'queued',
+          delivery: 'not_sent',
           terminal: false
         });
         jobStore.create({
@@ -2104,6 +2424,7 @@ export function createBridgeDaemon(options = {}) {
           requestId,
           taskId: null,
           status: 'queued',
+          delivery: 'not_sent',
           channel,
           taskName,
           conversationId: routeConversationId,
@@ -2129,6 +2450,7 @@ export function createBridgeDaemon(options = {}) {
         return sendJson(res, 202, {
           jobId,
           status: 'queued',
+          delivery: 'not_sent',
           cursor: queuedEvt?.cursor ?? eventBus.getLatestCursor(),
           next_cursor: eventBus.getLatestCursor(),
           deduplicated: false
@@ -2137,6 +2459,10 @@ export function createBridgeDaemon(options = {}) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
           code: err.code || 'INTERNAL_ERROR',
+          delivery: resolveFailureDelivery(err.code, {
+            dispatched: false,
+            explicit: err.delivery ?? null
+          }),
           error: err.message || String(err),
           ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
         });
@@ -2196,7 +2522,8 @@ export function createBridgeDaemon(options = {}) {
           since,
           timeoutMs: Math.round(timeoutSec * 1000),
           limit,
-          signal: ac.signal
+          signal: ac.signal,
+          onWaitStart: timeoutSec > 0 ? () => handleExtensionAttentionCheck() : undefined
         });
         if (res.writableEnded) return;
         return sendJson(res, 200, result);
@@ -2267,7 +2594,7 @@ export function createBridgeDaemon(options = {}) {
         const body = await readJsonBody(req);
         const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
         if (!prompt) {
-          return sendJson(res, 400, { ok: false, error: 'prompt is required' });
+          return sendJson(res, 400, { ok: false, delivery: 'not_sent', error: 'prompt is required' });
         }
         if (!body.allow_secrets) {
           const scan = detectSensitiveSecret(prompt);
@@ -2275,21 +2602,82 @@ export function createBridgeDaemon(options = {}) {
             return sendJson(res, 400, {
               ok: false,
               code: 'SECRET_DETECTED',
+              delivery: 'not_sent',
               error: `检测到疑似敏感凭据（${scan.reason}），已拦截发送。如确认安全可传 allow_secrets: true。`
             });
           }
         }
+        const route = parseRoute(body);
+        const channel = sanitizeShortLabel(body.channel, 64);
+        const taskName = sanitizeShortLabel(route.name, 128);
         const timeoutMs = resolveRequestTimeoutMs({
           explicitTimeoutMs: body.timeout_ms,
           model: body.model,
           prompt
         });
         const { fileIds, uploadFiles } = prepareUploadFiles(body.file_ids);
+        const availability = getExtensionAvailabilityError();
+        if (availability) {
+          if (isExtensionTransportOpen() && availability.code === 'EXTENSION_STALE') {
+            closeStaleExtension(availability.message);
+          }
+          const message =
+            availability.code === 'EXTENSION_DISCONNECTED'
+              ? 'Chrome 扩展尚未连接到本地桥接服务。请在 Chrome 扩展弹窗中填写 Token 并开启连接。'
+              : availability.message;
+          return sendJson(res, availability.statusCode, {
+            ok: false,
+            code: availability.code,
+            delivery: 'not_sent',
+            error: message
+          });
+        }
         const failIfBusy =
           body.fail_if_busy === true || req.headers?.['x-bridge-no-queue'] === '1';
+        if (failIfBusy && (activeRequest || pendingQueue.length > 0)) {
+          const status = getLockState();
+          return sendJson(res, 503, {
+            ok: false,
+            code: 'BRIDGE_BUSY',
+            delivery: 'not_sent',
+            error: 'GeminiWebBridge 当前忙，已拒绝排队',
+            diagnostics: {
+              stage: 'enqueue',
+              reason: 'bridge_busy',
+              activeRequestId: status.activeRequestId,
+              extensionActiveTaskId: status.extensionQueueState?.activeTaskId ?? null
+            }
+          });
+        }
+        const breakerDecision = enforceCircuitBreaker({
+          source: channel,
+          channel,
+          taskName
+        });
+        if (!breakerDecision.allowed) {
+          return sendJson(
+            res,
+            429,
+            {
+              ok: false,
+              code: 'CIRCUIT_OPEN',
+              delivery: 'not_sent',
+              error: `Submission circuit breaker is open (${breakerDecision.scope} limit reached)`,
+              scope: breakerDecision.scope,
+              limit: breakerDecision.limit,
+              count: breakerDecision.count,
+              windowMs: breakerDecision.windowMs,
+              retryAfterMs: breakerDecision.retryAfterMs,
+              retryAfterSec: breakerDecision.retryAfterSec
+            },
+            { 'Retry-After': String(breakerDecision.retryAfterSec) }
+          );
+        }
         const result = await enqueueGeminiRequest({
           prompt,
-          route: parseRoute(body),
+          route,
+          channel,
+          taskName,
           timeoutMs,
           preferPopup: body.prefer_popup ?? true,
           failIfBusy,
@@ -2318,6 +2706,10 @@ export function createBridgeDaemon(options = {}) {
         return sendJson(res, err.statusCode || 500, {
           ok: false,
           code: err.code || 'INTERNAL_ERROR',
+          delivery: resolveFailureDelivery(err.code, {
+            dispatched: false,
+            explicit: err.delivery ?? null
+          }),
           error: err.message || String(err),
           ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
         });
@@ -2396,6 +2788,7 @@ export function createBridgeDaemon(options = {}) {
             error: {
               message: streamAvailability.message,
               type: 'service_unavailable_error',
+              delivery: 'not_sent',
               code:
                 streamAvailability.code === 'EXTENSION_STALE'
                   ? 'extension_stale'
@@ -2506,6 +2899,10 @@ export function createBridgeDaemon(options = {}) {
                 message: err.message || String(err),
                 type: 'server_error',
                 code: err.code || 'internal_error',
+                delivery: resolveFailureDelivery(err.code, {
+                  dispatched: false,
+                  explicit: err.delivery ?? null
+                }),
                 ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
               }
             });
@@ -2520,6 +2917,10 @@ export function createBridgeDaemon(options = {}) {
             message: err.message || String(err),
             type: 'server_error',
             code: err.code || 'internal_error',
+            delivery: resolveFailureDelivery(err.code, {
+              dispatched: false,
+              explicit: err.delivery ?? null
+            }),
             ...(err.diagnostics ? { diagnostics: err.diagnostics } : {})
           }
         });
@@ -2533,7 +2934,8 @@ export function createBridgeDaemon(options = {}) {
     if (extensionWs && extensionWs !== ws) {
       socketCloseReasons.set(extensionWs, {
         code: 'EXTENSION_DISCONNECTED',
-        message: 'replaced by newer extension connection'
+        message: 'replaced by newer extension connection',
+        replaced: true
       });
       extensionWs.close(1000, 'replaced by newer extension connection');
     }
@@ -2546,6 +2948,9 @@ export function createBridgeDaemon(options = {}) {
     extensionLastSeenAt = Date.now();
     extensionLastPongAt = null;
     extensionQueueState = { activeTaskId: null, queueLength: 0 };
+    clearExtensionDisconnectGraceTimer();
+    extensionUnhealthySinceMs = null;
+    resolveAttentionSafe({ source: 'extension', severity: 'info' });
 
     // SimpleWebSocket emits close after error. Keep the daemon alive on reset.
     ws.on('error', () => {});
@@ -2647,6 +3052,8 @@ export function createBridgeDaemon(options = {}) {
       });
     },
     stop() {
+      stopping = true;
+      clearExtensionDisconnectGraceTimer();
       clearInterval(heartbeat);
       clearInterval(uploadSweepTimer);
       clearCooldownTimer();
