@@ -862,6 +862,8 @@ it('gates new_chat default helium+high and thinkingLevel on fixedNewChatModelSwi
     const seen: Array<[string | null, string | undefined, string | undefined, boolean]> = [];
     const daemon = daemonMod.createBridgeDaemon({
       configDir,
+      authDir: configDir,
+      ephemeral: true,
       token,
       minIntervalMs: 0,
       logger: (line: string) => logs.push(line)
