@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
  *   - `autoClearOrphanDraftOnDedicatedProfile`: boolean (default false)
  */
 export const DEFAULT_NEW_CHAT_MODEL = 'helium';
+export const DEFAULT_NEW_CHAT_TASK_MODEL = 'neon';
 export const DEFAULT_NEW_CHAT_THINKING_LEVEL = 'high';
 export const DEFAULT_NEW_CHAT_MODE = 'chat';
 export const DEFAULT_AUTO_CLEAR_ORPHAN_DRAFT = false;

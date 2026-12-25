@@ -2788,4 +2788,315 @@ describe('new-chat chat/task mode switching', () => {
     await check;
     expect(sendClick).not.toHaveBeenCalled();
   });
+
+  it('switches to Neon on live Task-mode DOM (data-mode-id, keyboard_arrow_down icon, no secondary span) and restores to Chat', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+
+    let currentToggleMode: 'chat' | 'task' = 'chat';
+    let currentModel: '氦' | 'Neon' = '氦';
+    const currentLevel = '高';
+    const events: string[] = [];
+
+    const inputArea = doc.querySelector('input-area-v2') ?? doc.body;
+    const row = doc.createElement('div');
+    row.className = 'gem-segmented-button-row-channel';
+    const makeSeg = (value: string, label: string, pressed: boolean) => {
+      const host = doc.createElement('gem-segmented-button');
+      host.setAttribute('data-value', value);
+      const btn = doc.createElement('button');
+      btn.setAttribute('aria-pressed', String(pressed));
+      btn.textContent = label;
+      host.append(btn);
+      return { host, btn };
+    };
+    const chatSeg = makeSeg('0', '对话', true);
+    const taskSeg = makeSeg('40', '任务', false);
+    row.append(chatSeg.host, taskSeg.host);
+    inputArea.prepend(row);
+
+    const switcher = doc.createElement('bard-mode-switcher');
+    // Extra helper button inside bard-mode-switcher must NOT make modelButton() ambiguous.
+    const extraBtn = doc.createElement('button');
+    extraBtn.textContent = 'helper';
+    const modelBtn = doc.createElement('button');
+    modelBtn.setAttribute('data-test-id', 'bard-mode-menu-button');
+    modelBtn.setAttribute('aria-haspopup', 'true');
+    modelBtn.setAttribute('aria-expanded', 'false');
+    modelBtn.setAttribute('aria-controls', 'ng-menu-a1315-734');
+    switcher.append(extraBtn, modelBtn);
+    inputArea.append(switcher);
+
+    const renderModeBtn = () => {
+      const container = doc.createElement('div');
+      container.setAttribute('data-test-id', 'logo-pill-label-container');
+      container.className = 'logo-pill-label-container input-area-switch-label ng-star-inserted';
+      const primary = doc.createElement('span');
+      primary.className = 'gds-body-m picker-primary-text ng-star-inserted';
+      primary.textContent = currentModel;
+      container.append(primary);
+      let label: string = currentModel;
+      if (currentToggleMode === 'chat') {
+        const secondary = doc.createElement('span');
+        secondary.className = 'gds-body-m picker-secondary-text ng-star-inserted';
+        secondary.textContent = currentLevel;
+        container.append(doc.createTextNode(' '), secondary);
+        label = `${currentModel} ${currentLevel}`;
+      }
+      const icon = doc.createElement('gem-icon');
+      icon.setAttribute('fonticonname', 'keyboard_arrow_down');
+      icon.textContent = 'keyboard_arrow_down';
+      container.append(icon);
+      modelBtn.replaceChildren(container);
+      modelBtn.setAttribute('aria-label', `打开模式选择器，当前模式为“${label}”`);
+    };
+    renderModeBtn();
+
+    const menu = doc.createElement('gem-menu');
+    menu.setAttribute('role', 'menu');
+    menu.id = 'ng-menu-a1315-734';
+    const makeLiveItem = (modeId: string, label: string, sublabel: string, checked: boolean) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      item.setAttribute('data-mode-id', modeId);
+      item.setAttribute('aria-checked', String(checked));
+      item.setAttribute('aria-haspopup', 'false');
+      const l = doc.createElement('span');
+      l.className = 'label';
+      l.textContent = label;
+      const s = doc.createElement('div');
+      s.className = 'sublabel';
+      s.textContent = sublabel;
+      item.append(l, s);
+      return item;
+    };
+    const heliumItem = makeLiveItem('56fdd199312815e2', '日常帮助', '氦', true);
+    const neonItem = makeLiveItem('e6fa609c3fa255c0', '更深入的分析', 'Neon', false);
+    const carbonItem = makeLiveItem('upsell_MODE_CATEGORY_ULTRA', '代码和复杂工作', 'Carbon', false);
+    menu.append(heliumItem, neonItem, carbonItem);
+
+    taskSeg.btn.addEventListener('click', () => {
+      events.push('toggle:task');
+      currentToggleMode = 'task';
+      chatSeg.btn.setAttribute('aria-pressed', 'false');
+      taskSeg.btn.setAttribute('aria-pressed', 'true');
+      renderModeBtn();
+    });
+    chatSeg.btn.addEventListener('click', () => {
+      events.push('toggle:chat');
+      currentToggleMode = 'chat';
+      chatSeg.btn.setAttribute('aria-pressed', 'true');
+      taskSeg.btn.setAttribute('aria-pressed', 'false');
+      renderModeBtn();
+    });
+    modelBtn.addEventListener('click', () => {
+      events.push('model:open');
+      modelBtn.setAttribute('aria-expanded', 'true');
+      doc.body.append(menu);
+    });
+    neonItem.addEventListener('click', () => {
+      events.push('model:select:neon');
+      currentModel = 'Neon';
+      heliumItem.setAttribute('aria-checked', 'false');
+      neonItem.setAttribute('aria-checked', 'true');
+      menu.remove();
+      modelBtn.setAttribute('aria-expanded', 'false');
+      renderModeBtn();
+    });
+
+    let currentUrl = 'https://gemini.google.com/app';
+    let expectedPrompt = 'task neon';
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      const uq = doc.createElement('user-query');
+      const qt = doc.createElement('div');
+      qt.className = 'query-text';
+      qt.textContent = expectedPrompt;
+      uq.append(qt);
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'neon ok';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(uq, response);
+      currentUrl = `https://gemini.google.com/app/${convId}`;
+    });
+    const onModelDetected = vi.fn();
+    const res = new GeminiAdapter(doc, () => currentUrl).sendAndStream('task neon', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task', switchModel: 'neon' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onModelDetected,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res).toBe('neon ok');
+    expect(events).toEqual(['toggle:task', 'model:open', 'model:select:neon']);
+    expect(modelBtn.getAttribute('aria-label')).toBe('打开模式选择器，当前模式为“Neon”');
+    expect(onModelDetected).toHaveBeenCalledWith('Neon');
+
+    // Switching back to Chat restores "Neon 高" without touching the menu
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    doc.querySelector('.ql-editor')!.textContent = '';
+    expectedPrompt = 'back chat';
+    currentUrl = 'https://gemini.google.com/app';
+    const onModelDetected2 = vi.fn();
+    events.length = 0;
+    const res2 = new GeminiAdapter(doc, () => currentUrl).sendAndStream('back chat', {
+      route: { id: null, accountIndex: 0, newChatMode: 'chat', switchModel: 'neon', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onModelDetected: onModelDetected2,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res2).toBe('neon ok');
+    expect(events).toEqual(['toggle:chat']);
+    expect(modelBtn.getAttribute('aria-label')).toBe('打开模式选择器，当前模式为“Neon 高”');
+    expect(onModelDetected2).toHaveBeenCalledWith('Neon 高');
+  });
+
+  it('gives model confirmation a dedicated post-click timeout budget and emits safe diagnostics on model_confirm_timeout', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildNewChatModeFixture(doc, 'task', '氦', '高');
+
+    // Case 1: Slow menu open (2.5s) + slow update after click (1.2s = 3.7s total > old shared 3s deadline)
+    // must still succeed with the dedicated 3s post-click confirm window.
+    const slowMenu = doc.createElement('gem-menu');
+    slowMenu.setAttribute('role', 'menu');
+    slowMenu.id = 'slow-mode-menu';
+    const slowNeon = doc.createElement('gem-menu-item');
+    slowNeon.setAttribute('role', 'menuitemradio');
+    slowNeon.setAttribute('aria-checked', 'false');
+    const l = doc.createElement('span');
+    l.className = 'label';
+    l.textContent = '更深入的分析';
+    const s = doc.createElement('div');
+    s.className = 'sublabel';
+    s.textContent = 'Neon';
+    slowNeon.append(l, s);
+    slowMenu.append(slowNeon);
+
+    const newBtn = fx.modelBtn.cloneNode(true) as HTMLElement;
+    fx.modelBtn.replaceWith(newBtn);
+    newBtn.setAttribute('aria-controls', slowMenu.id);
+    newBtn.addEventListener('click', () => {
+      newBtn.setAttribute('aria-expanded', 'true');
+      setTimeout(() => {
+        doc.body.append(slowMenu);
+      }, 2500);
+    });
+    slowNeon.addEventListener('click', () => {
+      setTimeout(() => {
+        const p = doc.createElement('span');
+        p.className = 'picker-primary-text';
+        p.textContent = 'Neon';
+        newBtn.replaceChildren(p);
+        newBtn.setAttribute('aria-label', '打开模式选择器，当前模式为“Neon”');
+        newBtn.setAttribute('aria-expanded', 'false');
+        slowMenu.remove();
+      }, 1200);
+    });
+
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc, 'slow neon', 'slow ok', (u) => { url1 = u; });
+    const res1 = new GeminiAdapter(doc, () => url1).sendAndStream('slow neon', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task', switchModel: 'neon' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await res1).toBe('slow ok');
+
+    // Case 2: Button never updates after click -> model_confirm_timeout with safe diagnostics
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx2 = buildNewChatModeFixture(doc2, 'task', '氦', '高');
+    const stuckMenu = doc2.createElement('gem-menu');
+    stuckMenu.setAttribute('role', 'menu');
+    stuckMenu.id = 'stuck-mode-menu';
+    const stuckNeon = doc2.createElement('gem-menu-item');
+    stuckNeon.setAttribute('role', 'menuitemradio');
+    stuckNeon.setAttribute('aria-checked', 'true');
+    const sl = doc2.createElement('span');
+    sl.className = 'label';
+    sl.textContent = '更深入的分析';
+    const ss = doc2.createElement('div');
+    ss.className = 'sublabel';
+    ss.textContent = 'Neon';
+    stuckNeon.append(sl, ss);
+    stuckMenu.append(stuckNeon);
+    const stuckBtn = fx2.modelBtn.cloneNode(true) as HTMLElement;
+    fx2.modelBtn.replaceWith(stuckBtn);
+    stuckBtn.setAttribute('aria-controls', stuckMenu.id);
+    stuckBtn.addEventListener('click', () => {
+      stuckBtn.setAttribute('aria-expanded', 'true');
+      doc2.body.append(stuckMenu);
+    });
+    const sendClick2 = wireSubmitReply(doc2, 'stuck model', 'nope', () => undefined);
+    const res2 = new GeminiAdapter(doc2, () => 'https://gemini.google.com/app').sendAndStream('stuck model', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task', switchModel: 'neon' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check2 = expect(res2).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_FAILED',
+      diagnostics: expect.objectContaining({
+        reason: 'model_confirm_timeout',
+        selected: true,
+        modelButtonCount: 1,
+        targetModel: 'neon',
+        parsedPrimary: 'helium',
+        parsedThinkingLevel: null,
+        hasPickerPrimarySpan: true,
+        hasPickerSecondarySpan: false,
+        rawPrimary: '氦',
+        modelAriaLabel: '打开模式选择器，当前模式为“氦”',
+        menuItemChecked: true
+      })
+    });
+    await vi.advanceTimersByTimeAsync(4500);
+    await check2;
+    expect(sendClick2).not.toHaveBeenCalled();
+  });
+
+  it('falls back to aria-label when picker-primary-text is non-empty but unparseable', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const btn = doc.createElement('button');
+    btn.setAttribute('data-test-id', 'bard-mode-menu-button');
+    btn.setAttribute('aria-label', '打开模式选择器，当前模式为“Neon”');
+    const primary = doc.createElement('span');
+    primary.className = 'picker-primary-text';
+    primary.textContent = 'Neon · 任务';
+    btn.append(primary);
+    doc.querySelector('input-area-v2')!.append(btn);
+
+    let url = 'https://gemini.google.com/app';
+    wireSubmitReply(doc, 'fallback aria', 'aria ok', (u) => { url = u; });
+    const res = new GeminiAdapter(doc, () => url).sendAndStream('fallback aria', {
+      route: { id: null, accountIndex: 0, switchModel: 'neon' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res).toBe('aria ok');
+  });
 });

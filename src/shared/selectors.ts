@@ -117,7 +117,7 @@ export const GEMINI_SELECTORS: PlatformSelectors = {
     ]
   },
   modelBadge: {
-    l1: ['bard-mode-switcher button', 'button[data-test-id="bard-mode-menu-button"]'],
+    l1: ['button[data-test-id="bard-mode-menu-button"]', 'bard-mode-switcher button'],
     l2: ['header button[aria-haspopup="menu"]']
   },
   newChatButton: {

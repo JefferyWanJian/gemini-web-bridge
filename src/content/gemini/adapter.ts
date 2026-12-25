@@ -70,6 +70,17 @@ function effectiveThinkingLevelForRoute(route: GeminiRoute): GeminiThinkingLevel
   return route.thinkingLevel;
 }
 
+function sanitizeModelDiagText(raw: string): string {
+  return (raw
+    .replace(/(?:https?|blob|data):[^\s)]+/gi, '[redacted_url]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:token|cookie|secret|api[_-]?key|password|auth)\s*[:=]\s*[^\s,;)]+/gi, '[redacted]')
+    .split(/[?#]/, 1)[0] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+}
+
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
   readonly diagnostics?: Record<string, unknown>;
@@ -432,8 +443,9 @@ export class GeminiAdapter {
   }
 
   detectModelLabel(): string {
-    const hit = queryStrict(this.doc, GEMINI_SELECTORS.modelBadge, { requireVisible: true });
-    const el = hit?.element;
+    const el =
+      this.modelButton() ??
+      queryStrict(this.doc, GEMINI_SELECTORS.modelBadge, { requireVisible: true })?.element;
     if (!el) return 'Gemini Web';
     const primary = el.querySelector('.picker-primary-text')?.textContent?.trim() ?? '';
     const secondary = el.querySelector('.picker-secondary-text')?.textContent?.trim() ?? '';
@@ -445,11 +457,42 @@ export class GeminiAdapter {
     return (clone.textContent ?? '').trim() || 'Gemini Web';
   }
 
+  private getVisibleModelButtons(): HTMLElement[] {
+    const byTestId = Array.from(
+      this.doc.querySelectorAll<HTMLElement>('button[data-test-id="bard-mode-menu-button"]')
+    ).filter(isElementVisible);
+    if (byTestId.length > 0) return byTestId;
+    return Array.from(
+      this.doc.querySelectorAll<HTMLElement>('bard-mode-switcher button')
+    ).filter(isElementVisible);
+  }
+
   private modelButton(): HTMLElement | undefined {
-    const buttons = Array.from(this.doc.querySelectorAll<HTMLElement>(
-      'bard-mode-switcher button, button[data-test-id="bard-mode-menu-button"]'
-    )).filter(isElementVisible);
+    const buttons = this.getVisibleModelButtons();
     return buttons.length === 1 ? buttons[0] : undefined;
+  }
+
+  private buildModelButtonDiagnostics(
+    targetModel: 'helium' | 'neon' | undefined
+  ): Record<string, unknown> {
+    const buttons = this.getVisibleModelButtons();
+    const button = buttons.length === 1 ? buttons[0] : undefined;
+    const primaryEl = button?.querySelector('.picker-primary-text') ?? null;
+    const secondaryEl = button?.querySelector('.picker-secondary-text') ?? null;
+    const rawPrimary = primaryEl?.textContent?.trim() ?? '';
+    const ariaLabel = (button?.getAttribute('aria-label') ?? '').trim();
+    const state = this.parseModelButtonState(button);
+    return {
+      modelButtonCount: buttons.length,
+      modelButtonDisabled: button ? !isButtonEnabled(button) : null,
+      targetModel: targetModel ?? null,
+      parsedPrimary: state.primary,
+      parsedThinkingLevel: state.thinkingLevel,
+      hasPickerPrimarySpan: Boolean(primaryEl),
+      hasPickerSecondarySpan: Boolean(secondaryEl),
+      ...(rawPrimary ? { rawPrimary: sanitizeModelDiagText(rawPrimary) } : {}),
+      ...(ariaLabel ? { modelAriaLabel: sanitizeModelDiagText(ariaLabel) } : {})
+    };
   }
 
   private parseModelModeText(text: string): 'helium' | 'neon' | null {
@@ -506,17 +549,17 @@ export class GeminiAdapter {
       ? this.parseThinkingLevelText(rawSecondary)
       : null;
 
-    if (!rawPrimary || !rawSecondary) {
+    if (!primary || !thinkingLevel) {
       const textParsed = this.parseCombinedModelLabel(this.readCleanElementText(button));
-      if (!rawPrimary && textParsed.primary) primary = textParsed.primary;
-      if (!rawSecondary && textParsed.thinkingLevel) thinkingLevel = textParsed.thinkingLevel;
+      if (!primary && textParsed.primary) primary = textParsed.primary;
+      if (!thinkingLevel && textParsed.thinkingLevel) thinkingLevel = textParsed.thinkingLevel;
 
       const ariaLabel = (button.getAttribute('aria-label') ?? '').trim();
-      if (ariaLabel && ((!rawPrimary && !primary) || (!rawSecondary && !thinkingLevel))) {
+      if (ariaLabel && (!primary || !thinkingLevel)) {
         const quoted = /[“"]([^“”"]+)[”"]\s*$/.exec(ariaLabel)?.[1] ?? ariaLabel;
         const ariaParsed = this.parseCombinedModelLabel(quoted);
-        if (!rawPrimary && !primary && ariaParsed.primary) primary = ariaParsed.primary;
-        if (!rawSecondary && !thinkingLevel && ariaParsed.thinkingLevel) {
+        if (!primary && ariaParsed.primary) primary = ariaParsed.primary;
+        if (!thinkingLevel && ariaParsed.thinkingLevel) {
           thinkingLevel = ariaParsed.thinkingLevel;
         }
       }
@@ -1271,9 +1314,12 @@ export class GeminiAdapter {
           });
         }
         if (btn.getAttribute('aria-expanded') !== 'true') reliableClick(btn);
-        const deadline = Date.now() + 3000;
+        const menuDeadline = Date.now() + 3000;
         let selected = false;
-        while (Date.now() < deadline) {
+        let selectedItemChecked: boolean | null = null;
+        let selectedAt = 0;
+        let confirmDeadline = 0;
+        while (Date.now() < (selected ? confirmDeadline : menuDeadline)) {
           await sleep(100, signal);
           verify();
           if (selected) {
@@ -1301,15 +1347,24 @@ export class GeminiAdapter {
               { menuFound: true, menuItemCount: items.length, menuItemDisabled: item ? !isButtonEnabled(item) : null }
             );
           }
+          selectedItemChecked =
+            item.getAttribute('aria-checked') === 'true' ||
+            item.classList.contains('selected') ||
+            Boolean(item.querySelector('.selected'));
           reliableClick(item);
           selected = true;
+          selectedAt = Date.now();
+          confirmDeadline = selectedAt + 3000;
         }
         if (!selected) throw unsupported('model_menu_timeout', { selected: false });
         if (!matchesTargetModel(this.modelButton())) {
           throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '模型选择后未能确认当前模型', {
             ...this.inspectRouteState(route, 'model_switch').diagnostics,
+            ...this.buildModelButtonDiagnostics(targetModel),
             reason: 'model_confirm_timeout',
-            selected: true
+            selected: true,
+            menuItemChecked: selectedItemChecked,
+            confirmElapsedMs: selectedAt > 0 ? Date.now() - selectedAt : 0
           });
         }
       }

@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs';
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
 import {
+  DEFAULT_NEW_CHAT_TASK_MODEL,
   persistPublicBaseUrlFromEnv,
   resolveAutoClearOrphanDraft,
   resolveDefaultNewChatSettings,
@@ -298,6 +299,15 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'sendButtonDisabled',
   'modelButtonCount',
   'modelButtonDisabled',
+  'targetModel',
+  'parsedPrimary',
+  'parsedThinkingLevel',
+  'hasPickerPrimarySpan',
+  'hasPickerSecondarySpan',
+  'rawPrimary',
+  'modelAriaLabel',
+  'menuItemChecked',
+  'confirmElapsedMs',
   'menuFound',
   'menuItemCount',
   'menuItemDisabled',
@@ -434,6 +444,15 @@ export function sanitizeDiagnosticsForLog(raw) {
         if (VALID_MEDIA_MATCH_SOURCES.has(val)) out[key] = val;
       } else if (key === 'videoState') {
         if (VALID_VIDEO_STATES.has(val)) out[key] = val;
+      } else if (key === 'rawPrimary' || key === 'modelAriaLabel') {
+        const scrubbed = val
+          .replace(/(?:https?|blob|data):[^\s)]+/gi, '[redacted_url]')
+          .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+          .replace(/\b(?:token|cookie|secret|api[_-]?key|password|auth)\s*[:=]\s*[^\s,;)]+/gi, '[redacted]')
+          .split(/[?#]/, 1)[0]
+          .replace(/\s+/g, ' ')
+          .trim();
+        out[key] = scrubbed.slice(0, 64);
       } else {
         const stripped = val.split(/[?#]/, 1)[0];
         out[key] = stripped.slice(0, 128);
@@ -1625,7 +1644,14 @@ export function createBridgeDaemon(options = {}) {
     let effectiveSwitchModel = next.route.switchModel;
     let effectiveThinkingLevel = next.route.thinkingLevel;
     if (next.route.fresh === true && !next.modelExplicit && defaults) {
-      const defaultModel = effectiveSwitchModel === undefined ? defaults.model : null;
+      const defaultModel =
+        effectiveSwitchModel === undefined
+          ? effectiveNewChatMode === 'task'
+            ? defaults.modelSource === 'default'
+              ? DEFAULT_NEW_CHAT_TASK_MODEL
+              : defaults.model
+            : defaults.model
+          : null;
       const shouldApplyDefaultThinking =
         effectiveNewChatMode !== 'task' &&
         effectiveThinkingLevel === undefined &&

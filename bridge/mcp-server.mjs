@@ -39,7 +39,7 @@ const TOOLS = [
         model: {
           type: 'string',
           description:
-            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high when configured and supported by the extension.'
+            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high in chat mode and neon (no default thinking_level) in task mode when configured and supported by the extension.'
         },
         thinking_level: {
           type: 'string',
@@ -94,7 +94,7 @@ const TOOLS = [
         model: {
           type: 'string',
           description:
-            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high when configured and supported by the extension.'
+            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high in chat mode and neon (no default thinking_level) in task mode when configured and supported by the extension.'
         },
         thinking_level: {
           type: 'string',

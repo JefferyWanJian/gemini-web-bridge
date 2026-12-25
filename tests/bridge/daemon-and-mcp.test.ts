@@ -1130,8 +1130,10 @@ it('validates new_chat_mode, gates task mode on fixedNewChatTaskMode, and relaxe
 
     // Default chat mode keeps helium + high unchanged
     expect((await ask({ new_chat: true })).status).toBe(200);
-    // Explicit task mode with default helium + high relaxes default thinkingLevel
+    // Explicit task mode defaults to neon (relaxing default thinkingLevel)
     expect((await ask({ new_chat: true, new_chat_mode: 'task' })).status).toBe(200);
+    // Explicit task mode model override works
+    expect((await ask({ new_chat: true, new_chat_mode: 'task', model: 'helium' })).status).toBe(200);
     // Explicit task mode with caller-explicit thinking_level keeps thinkingLevelExplicit: true
     expect((await ask({ new_chat: true, new_chat_mode: 'task', model: 'helium high' })).status).toBe(200);
     expect((await ask({ new_chat: true, new_chat_mode: 'task', thinking_level: 'low' })).status).toBe(200);
@@ -1140,16 +1142,56 @@ it('validates new_chat_mode, gates task mode on fixedNewChatTaskMode, and relaxe
     expect((await ask({ new_chat: true })).status).toBe(200);
     expect((await ask({ new_chat: true, new_chat_mode: 'chat' })).status).toBe(200);
     expect((await ask({ conversation: fixedId })).status).toBe(200);
+    // Explicit defaultNewChatModel config overrides task-mode neon default (including null disable)
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ defaultNewChatMode: 'task', defaultNewChatModel: null }));
+    expect((await ask({ new_chat: true })).status).toBe(200);
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ defaultNewChatMode: 'task', defaultNewChatModel: 'helium' }));
+    expect((await ask({ new_chat: true })).status).toBe(200);
 
     expect(seen).toEqual([
       { targetId: null, switchModel: 'helium', thinkingLevel: 'high', thinkingLevelExplicit: false, newChatMode: 'chat', newChat: true },
+      { targetId: null, switchModel: 'neon', thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true },
       { targetId: null, switchModel: 'helium', thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true },
       { targetId: null, switchModel: 'helium', thinkingLevel: 'high', thinkingLevelExplicit: true, newChatMode: 'task', newChat: true },
-      { targetId: null, switchModel: 'helium', thinkingLevel: 'low', thinkingLevelExplicit: true, newChatMode: 'task', newChat: true },
-      { targetId: null, switchModel: 'helium', thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true },
+      { targetId: null, switchModel: 'neon', thinkingLevel: 'low', thinkingLevelExplicit: true, newChatMode: 'task', newChat: true },
+      { targetId: null, switchModel: 'neon', thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true },
       { targetId: null, switchModel: 'helium', thinkingLevel: 'high', thinkingLevelExplicit: false, newChatMode: 'chat', newChat: true },
-      { targetId: fixedId, switchModel: undefined, thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: undefined, newChat: false }
+      { targetId: fixedId, switchModel: undefined, thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: undefined, newChat: false },
+      { targetId: null, switchModel: undefined, thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true },
+      { targetId: null, switchModel: 'helium', thinkingLevel: undefined, thinkingLevelExplicit: undefined, newChatMode: 'task', newChat: true }
     ]);
+
+    // Safe diagnostic sanitizer preserves model-switch diagnostic keys and scrubs secrets/URLs
+    expect(
+      daemonMod.sanitizeDiagnosticsForLog({
+        stage: 'model_switch',
+        reason: 'model_confirm_timeout',
+        modelButtonCount: 1,
+        targetModel: 'neon',
+        parsedPrimary: 'helium',
+        parsedThinkingLevel: null,
+        hasPickerPrimarySpan: true,
+        hasPickerSecondarySpan: false,
+        rawPrimary: '氦 https://secret.example/x?token=abc',
+        modelAriaLabel: '打开模式选择器 Bearer supersecretvalue123456',
+        menuItemChecked: false,
+        confirmElapsedMs: 3005,
+        prompt: 'must-be-dropped'
+      })
+    ).toEqual({
+      stage: 'model_switch',
+      reason: 'model_confirm_timeout',
+      modelButtonCount: 1,
+      targetModel: 'neon',
+      parsedPrimary: 'helium',
+      parsedThinkingLevel: null,
+      hasPickerPrimarySpan: true,
+      hasPickerSecondarySpan: false,
+      rawPrimary: '氦 [redacted_url]',
+      modelAriaLabel: '打开模式选择器 Bearer [redacted]',
+      menuItemChecked: false,
+      confirmElapsedMs: 3005
+    });
   } finally {
     rmSync(configDir, { recursive: true, force: true });
   }
