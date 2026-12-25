@@ -1192,6 +1192,32 @@ it('validates new_chat_mode, gates task mode on fixedNewChatTaskMode, and relaxe
       menuItemChecked: false,
       confirmElapsedMs: 3005
     });
+    expect(
+      daemonMod.sanitizeDiagnosticsForLog({
+        stage: 'model_switch',
+        reason: 'thinking_level_menu_timeout',
+        selected: false,
+        menuFound: true,
+        menuAlreadyOpen: false,
+        triggerRevealed: true,
+        triggerAriaExpanded: false,
+        triggerHasControls: true,
+        visibleMenuCount: 1,
+        prompt: 'must-be-dropped',
+        token: 'must-be-dropped',
+        cookie: 'must-be-dropped'
+      })
+    ).toEqual({
+      stage: 'model_switch',
+      reason: 'thinking_level_menu_timeout',
+      selected: false,
+      menuFound: true,
+      menuAlreadyOpen: false,
+      triggerRevealed: true,
+      triggerAriaExpanded: false,
+      triggerHasControls: true,
+      visibleMenuCount: 1
+    });
   } finally {
     rmSync(configDir, { recursive: true, force: true });
   }

@@ -1296,9 +1296,18 @@ export class GeminiAdapter {
       !targetLevel || (Boolean(btn) && this.parseModelButtonState(btn).thinkingLevel === targetLevel);
 
     verify();
-    const initialButton = this.modelButton();
+    let initialButton = this.modelButton();
+    if (!initialButton || !isButtonEnabled(initialButton)) {
+      const buttonDeadline = Date.now() + 3000;
+      while ((!initialButton || !isButtonEnabled(initialButton)) && Date.now() < buttonDeadline) {
+        await sleep(100, signal);
+        verify();
+        initialButton = this.modelButton();
+      }
+    }
     if (!initialButton || !isButtonEnabled(initialButton)) {
       throw unsupported(!initialButton ? 'model_button_missing' : 'model_button_disabled', {
+        ...this.buildModelButtonDiagnostics(targetModel),
         modelButtonDisabled: initialButton ? !isButtonEnabled(initialButton) : null
       });
     }
@@ -1310,6 +1319,7 @@ export class GeminiAdapter {
         const btn = this.modelButton();
         if (!btn || !isButtonEnabled(btn)) {
           throw unsupported(!btn ? 'model_button_missing' : 'model_button_disabled', {
+            ...this.buildModelButtonDiagnostics(targetModel),
             modelButtonDisabled: btn ? !isButtonEnabled(btn) : null
           });
         }
@@ -1374,6 +1384,7 @@ export class GeminiAdapter {
         const btn = this.modelButton();
         if (!btn || !isButtonEnabled(btn)) {
           throw unsupported(!btn ? 'model_button_missing' : 'model_button_disabled', {
+            ...this.buildModelButtonDiagnostics(targetModel),
             modelButtonDisabled: btn ? !isButtonEnabled(btn) : null
           });
         }
@@ -1381,13 +1392,27 @@ export class GeminiAdapter {
         if (!alreadyOpen && btn.getAttribute('aria-expanded') !== 'true') {
           reliableClick(btn);
         }
-        const deadline = Date.now() + 3000;
+        const menuDeadline = Date.now() + 3000;
+        let submenuDeadline = 0;
+        let levelConfirmDeadline = 0;
+        const hoverWaitMs = 250;
         let mainMenuSeen = alreadyOpen;
         let triggerSeen = false;
-        let triggerRevealed = false;
+        let hoverSent = false;
+        let hoverSentAt = 0;
+        let clickFallbackSent = false;
+        let lastTriggerExpanded: boolean | null = null;
+        let lastTriggerHasControls: boolean | null = null;
         let submenuSeen = false;
         let levelSelected = false;
-        while (Date.now() < deadline) {
+        while (
+          Date.now() <
+          (levelSelected
+            ? levelConfirmDeadline
+            : triggerSeen
+              ? submenuDeadline
+              : menuDeadline)
+        ) {
           await sleep(100, signal);
           verify();
           if (levelSelected) {
@@ -1408,20 +1433,34 @@ export class GeminiAdapter {
           }
           const trigger = triggerHit.trigger;
           if (!trigger) continue;
-          triggerSeen = true;
+          if (!triggerSeen) {
+            triggerSeen = true;
+            submenuDeadline = Date.now() + 3000;
+          }
+          lastTriggerExpanded = trigger.getAttribute('aria-expanded') === 'true';
+          lastTriggerHasControls = Boolean(
+            trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns')
+          );
           if (!isButtonEnabled(trigger)) {
             throw unsupported('thinking_level_trigger_disabled', { menuFound: true });
           }
 
           const submenu = this.findThinkingLevelSubmenu(trigger, mainMenu);
           if (!submenu) {
-            if (!triggerRevealed && trigger.getAttribute('aria-expanded') !== 'true') {
-              trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-              if (!this.findThinkingLevelSubmenu(trigger, mainMenu) &&
-                  trigger.getAttribute('aria-expanded') !== 'true') {
+            if (!lastTriggerExpanded) {
+              if (!hoverSent) {
+                if (typeof PointerEvent === 'function') {
+                  trigger.dispatchEvent(
+                    new PointerEvent('pointerenter', { bubbles: false, pointerType: 'mouse' })
+                  );
+                }
+                trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                hoverSent = true;
+                hoverSentAt = Date.now();
+              } else if (!clickFallbackSent && Date.now() - hoverSentAt >= hoverWaitMs) {
                 reliableClick(trigger);
+                clickFallbackSent = true;
               }
-              triggerRevealed = true;
             }
             continue;
           }
@@ -1444,6 +1483,7 @@ export class GeminiAdapter {
           }
           reliableClick(item);
           levelSelected = true;
+          levelConfirmDeadline = Date.now() + 3000;
         }
         if (!levelSelected) {
           const timeoutReason = !mainMenuSeen
@@ -1453,7 +1493,15 @@ export class GeminiAdapter {
               : !submenuSeen
                 ? 'thinking_level_menu_timeout'
                 : 'thinking_level_item_missing';
-          throw unsupported(timeoutReason, { selected: false, menuFound: mainMenuSeen });
+          throw unsupported(timeoutReason, {
+            selected: false,
+            menuFound: mainMenuSeen,
+            menuAlreadyOpen: alreadyOpen,
+            triggerRevealed: hoverSent || clickFallbackSent,
+            triggerAriaExpanded: lastTriggerExpanded,
+            triggerHasControls: lastTriggerHasControls,
+            visibleMenuCount: this.getVisibleModeMenus().length
+          });
         }
         if (!matchesTargetLevel(this.modelButton())) {
           throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '思考等级选择后未能确认当前等级', {

@@ -1539,8 +1539,8 @@ describe('model selection in a verified conversation', () => {
       throttleMs: 20,
       completionStableMs: 80
     });
-    // Let two-step switch complete, then drift thinking level before submit click
-    await vi.advanceTimersByTimeAsync(350);
+    // Let switch complete (including hover-wait before click fallback), then drift thinking level before submit click
+    await vi.advanceTimersByTimeAsync(700);
     fx.setState('氦', '低');
     const check = expect(res).rejects.toMatchObject({
       code: 'MODEL_SWITCH_FAILED',
@@ -3098,5 +3098,252 @@ describe('new-chat chat/task mode switching', () => {
     });
     await vi.advanceTimersByTimeAsync(1200);
     expect(await res).toBe('aria ok');
+  });
+
+  it('polls for delayed modelButton() hydration and logs modelButtonCount on missing/duplicate failures', async () => {
+    // (a1) Delayed hydration: button appears 400ms after input is ready
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc1.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc1, 'delayed btn', 'hydrated ok', (u) => { url1 = u; });
+    setTimeout(() => {
+      const btn = doc1.createElement('button');
+      btn.setAttribute('data-test-id', 'bard-mode-menu-button');
+      btn.setAttribute('aria-label', '打开模式选择器，当前模式为“氦 高”');
+      const p = doc1.createElement('span');
+      p.className = 'picker-primary-text';
+      p.textContent = '氦';
+      const s = doc1.createElement('span');
+      s.className = 'picker-secondary-text';
+      s.textContent = '高';
+      btn.append(p, doc1.createTextNode(' '), s);
+      doc1.querySelector('input-area-v2')!.append(btn);
+    }, 400);
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('delayed btn', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res1).toBe('hydrated ok');
+
+    // (a2) Persistently missing -> modelButtonCount: 0
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const sendClick2 = wireSubmitReply(doc2, 'missing btn', 'nope', () => undefined);
+    const res2 = new GeminiAdapter(doc2, () => 'https://gemini.google.com/app').sendAndStream('missing btn', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check2 = expect(res2).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'model_button_missing',
+        modelButtonCount: 0,
+        modelButtonDisabled: null
+      })
+    });
+    await vi.advanceTimersByTimeAsync(3500);
+    await check2;
+    expect(sendClick2).not.toHaveBeenCalled();
+
+    // (a3) Persistently duplicate -> modelButtonCount: 2
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc3.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    for (let i = 0; i < 2; i++) {
+      const btn = doc3.createElement('button');
+      btn.setAttribute('data-test-id', 'bard-mode-menu-button');
+      btn.textContent = '氦 高';
+      doc3.querySelector('input-area-v2')!.append(btn);
+    }
+    const sendClick3 = wireSubmitReply(doc3, 'dup btn', 'nope', () => undefined);
+    const res3 = new GeminiAdapter(doc3, () => 'https://gemini.google.com/app').sendAndStream('dup btn', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check3 = expect(res3).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'model_button_missing',
+        modelButtonCount: 2,
+        modelButtonDisabled: null
+      })
+    });
+    await vi.advanceTimersByTimeAsync(3500);
+    await check3;
+    expect(sendClick3).not.toHaveBeenCalled();
+  });
+
+  it('waits for async hover-open thinking_level submenu without clicking, falls back to click after hover timeout, and logs safe timeout diagnostics', async () => {
+    const buildHoverFixture = (
+      doc: Document,
+      mode: 'hover-opens' | 'click-opens' | 'stuck'
+    ) => {
+      doc.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+      const btn = doc.createElement('button');
+      btn.setAttribute('data-test-id', 'bard-mode-menu-button');
+      btn.setAttribute('aria-haspopup', 'true');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-controls', 'hover-main-menu');
+      const render = (lvl: string) => {
+        const p = doc.createElement('span');
+        p.className = 'picker-primary-text';
+        p.textContent = '氦';
+        const s = doc.createElement('span');
+        s.className = 'picker-secondary-text';
+        s.textContent = lvl;
+        btn.replaceChildren(p, doc.createTextNode(' '), s);
+        btn.setAttribute('aria-label', `打开模式选择器，当前模式为“氦 ${lvl}”`);
+      };
+      render('低');
+      doc.querySelector('input-area-v2')!.append(btn);
+
+      const mainMenu = doc.createElement('gem-menu');
+      mainMenu.setAttribute('role', 'menu');
+      mainMenu.id = 'hover-main-menu';
+      const trigger = doc.createElement('gem-menu-item');
+      trigger.setAttribute('value', 'thinking_level');
+      trigger.setAttribute('role', 'menuitem');
+      trigger.setAttribute('aria-haspopup', 'true');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.setAttribute('aria-controls', 'hover-submenu');
+      trigger.textContent = '思考等级';
+      mainMenu.append(trigger);
+
+      const submenu = doc.createElement('gem-menu');
+      submenu.setAttribute('role', 'menu');
+      submenu.id = 'hover-submenu';
+      const highItem = doc.createElement('gem-menu-item');
+      highItem.setAttribute('role', 'menuitemradio');
+      const hl = doc.createElement('span');
+      hl.className = 'label';
+      hl.textContent = '高';
+      highItem.append(hl);
+      submenu.append(highItem);
+
+      let triggerClicks = 0;
+      let hoverEvents = 0;
+      const openSubmenu = () => {
+        trigger.setAttribute('aria-expanded', 'true');
+        mainMenu.append(submenu);
+      };
+      btn.addEventListener('click', () => {
+        btn.setAttribute('aria-expanded', 'true');
+        doc.body.append(mainMenu);
+      });
+      trigger.addEventListener('mouseenter', () => {
+        hoverEvents++;
+        if (mode === 'hover-opens') {
+          setTimeout(openSubmenu, 150);
+        }
+      });
+      trigger.addEventListener('click', () => {
+        triggerClicks++;
+        if (mode === 'hover-opens') {
+          // A spurious click during async hover open would toggle it shut!
+          submenu.remove();
+          trigger.setAttribute('aria-expanded', 'false');
+        } else if (mode === 'click-opens') {
+          openSubmenu();
+        }
+      });
+      highItem.addEventListener('click', () => {
+        render('高');
+        submenu.remove();
+        mainMenu.remove();
+        trigger.setAttribute('aria-expanded', 'false');
+        btn.setAttribute('aria-expanded', 'false');
+      });
+      doc.addEventListener('keydown', (e) => {
+        if ((e as KeyboardEvent).key === 'Escape') {
+          submenu.remove();
+          mainMenu.remove();
+          btn.setAttribute('aria-expanded', 'false');
+        }
+      });
+      return { getTriggerClicks: () => triggerClicks, getHoverEvents: () => hoverEvents };
+    };
+
+    // (b) Async hover open at 150ms succeeds with 0 clicks on trigger
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx1 = buildHoverFixture(doc1, 'hover-opens');
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc1, 'hover open', 'hover ok', (u) => { url1 = u; });
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('hover open', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res1).toBe('hover ok');
+    expect(fx1.getHoverEvents()).toBe(1);
+    expect(fx1.getTriggerClicks()).toBe(0);
+
+    // (c) Hover does not open -> falls back to reliableClick(trigger) once after hover wait
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx2 = buildHoverFixture(doc2, 'click-opens');
+    let url2 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc2, 'click fallback', 'click ok', (u) => { url2 = u; });
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('click fallback', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await res2).toBe('click ok');
+    expect(fx2.getHoverEvents()).toBe(1);
+    expect(fx2.getTriggerClicks()).toBe(1);
+
+    // (d) Neither hover nor click opens submenu -> thinking_level_menu_timeout with safe diagnostics
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    buildHoverFixture(doc3, 'stuck');
+    const sendClick3 = wireSubmitReply(doc3, 'stuck submenu', 'nope', () => undefined);
+    const res3 = new GeminiAdapter(doc3, () => 'https://gemini.google.com/app').sendAndStream('stuck submenu', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check3 = expect(res3).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'thinking_level_menu_timeout',
+        selected: false,
+        menuFound: true,
+        menuAlreadyOpen: false,
+        triggerRevealed: true,
+        triggerAriaExpanded: false,
+        triggerHasControls: true,
+        visibleMenuCount: 1
+      })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check3;
+    expect(sendClick3).not.toHaveBeenCalled();
   });
 });
