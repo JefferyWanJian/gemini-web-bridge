@@ -289,7 +289,16 @@ export class GeminiAdapter {
 
   detectModelLabel(): string {
     const hit = queryStrict(this.doc, GEMINI_SELECTORS.modelBadge, { requireVisible: true });
-    return (hit?.element.textContent ?? '').trim() || 'Gemini Web';
+    const el = hit?.element;
+    if (!el) return 'Gemini Web';
+    const primary = el.querySelector('.picker-primary-text')?.textContent?.trim() ?? '';
+    const secondary = el.querySelector('.picker-secondary-text')?.textContent?.trim() ?? '';
+    if (primary || secondary) {
+      return [primary, secondary].filter(Boolean).join(' ');
+    }
+    const clone = el.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('gem-icon, mat-icon').forEach(node => node.remove());
+    return (clone.textContent ?? '').trim() || 'Gemini Web';
   }
 
   private modelButton(): HTMLElement | undefined {
@@ -299,11 +308,88 @@ export class GeminiAdapter {
     return buttons.length === 1 ? buttons[0] : undefined;
   }
 
-  private matchesModelText(text: string, model: 'helium' | 'neon'): boolean {
+  private parseModelModeText(text: string): 'helium' | 'neon' | null {
     const label = text.trim();
-    return model === 'helium'
-      ? /^(?:gemini\s*)?(?:氦|helium)$/i.test(label)
-      : /^(?:gemini\s*)?neon$/i.test(label);
+    if (!label) return null;
+    if (/^(?:gemini[\s_-]*)?(?:氦|helium)$/i.test(label)) return 'helium';
+    if (/^(?:gemini[\s_-]*)?neon$/i.test(label)) return 'neon';
+    return null;
+  }
+
+  private parseThinkingLevelText(text: string): 'low' | 'medium' | 'high' | null {
+    const label = text.trim().toLowerCase();
+    if (label === '低' || label === 'low') return 'low';
+    if (label === '中' || label === 'medium') return 'medium';
+    if (label === '高' || label === 'high') return 'high';
+    return null;
+  }
+
+  private parseCombinedModelLabel(text: string): {
+    primary: 'helium' | 'neon' | null;
+    thinkingLevel: 'low' | 'medium' | 'high' | null;
+  } {
+    const label = text.trim();
+    if (!label) return { primary: null, thinkingLevel: null };
+    const singleMode = this.parseModelModeText(label);
+    if (singleMode) return { primary: singleMode, thinkingLevel: null };
+    const compound =
+      /^(?:gemini[\s_-]*)?(氦|helium|neon)(?:[\s_-]+|(?<=氦)|(?=[低中高]))(低|中|高|low|medium|high)$/i.exec(label);
+    if (compound) {
+      const modeToken = compound[1]!.toLowerCase();
+      return {
+        primary: modeToken === 'neon' ? 'neon' : 'helium',
+        thinkingLevel: this.parseThinkingLevelText(compound[2]!)
+      };
+    }
+    return { primary: null, thinkingLevel: null };
+  }
+
+  private readCleanElementText(element: HTMLElement): string {
+    const clone = element.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('gem-icon, mat-icon').forEach(node => node.remove());
+    return (clone.textContent ?? '').trim();
+  }
+
+  private parseModelButtonState(button: HTMLElement | undefined): {
+    primary: 'helium' | 'neon' | null;
+    thinkingLevel: 'low' | 'medium' | 'high' | null;
+  } {
+    if (!button) return { primary: null, thinkingLevel: null };
+    const rawPrimary = button.querySelector('.picker-primary-text')?.textContent?.trim() ?? '';
+    const rawSecondary = button.querySelector('.picker-secondary-text')?.textContent?.trim() ?? '';
+    let primary: 'helium' | 'neon' | null = rawPrimary ? this.parseModelModeText(rawPrimary) : null;
+    let thinkingLevel: 'low' | 'medium' | 'high' | null = rawSecondary
+      ? this.parseThinkingLevelText(rawSecondary)
+      : null;
+
+    if (!rawPrimary || !rawSecondary) {
+      const textParsed = this.parseCombinedModelLabel(this.readCleanElementText(button));
+      if (!rawPrimary && textParsed.primary) primary = textParsed.primary;
+      if (!rawSecondary && textParsed.thinkingLevel) thinkingLevel = textParsed.thinkingLevel;
+
+      const ariaLabel = (button.getAttribute('aria-label') ?? '').trim();
+      if (ariaLabel && ((!rawPrimary && !primary) || (!rawSecondary && !thinkingLevel))) {
+        const quoted = /[“"]([^“”"]+)[”"]\s*$/.exec(ariaLabel)?.[1] ?? ariaLabel;
+        const ariaParsed = this.parseCombinedModelLabel(quoted);
+        if (!rawPrimary && !primary && ariaParsed.primary) primary = ariaParsed.primary;
+        if (!rawSecondary && !thinkingLevel && ariaParsed.thinkingLevel) {
+          thinkingLevel = ariaParsed.thinkingLevel;
+        }
+      }
+    }
+    return { primary, thinkingLevel };
+  }
+
+  private matchesRouteModel(button: HTMLElement | undefined, route: GeminiRoute): boolean {
+    if (!button) return false;
+    const state = this.parseModelButtonState(button);
+    if (route.switchModel && state.primary !== route.switchModel) return false;
+    if (route.thinkingLevel && state.thinkingLevel !== route.thinkingLevel) return false;
+    return true;
+  }
+
+  private matchesModelText(text: string, model: 'helium' | 'neon'): boolean {
+    return this.parseCombinedModelLabel(text).primary === model;
   }
 
   private matchesModel(
@@ -312,25 +398,229 @@ export class GeminiAdapter {
     isMenuItem = false
   ): boolean {
     if (!element) return false;
-    const text = (element.textContent ?? '').trim();
+    if (!isMenuItem) {
+      return this.parseModelButtonState(element).primary === model;
+    }
+    const text = this.readCleanElementText(element);
     if (text && this.matchesModelText(text, model)) return true;
     const ariaLabel = (element.getAttribute('aria-label') ?? '').trim();
-    if (ariaLabel) {
-      if (this.matchesModelText(ariaLabel, model)) return true;
-      if (!isMenuItem) {
-        const quoted = /[“"]([^“”"]+)[”"]\s*$/.exec(ariaLabel)?.[1];
-        if (quoted && this.matchesModelText(quoted, model)) return true;
-      }
-    }
-    if (!isMenuItem) return false;
+    if (ariaLabel && this.matchesModelText(ariaLabel, model)) return true;
     const clone = element.cloneNode(true) as HTMLElement;
     clone
-      .querySelectorAll('.trailing-badge, .badge, .leading-container')
+      .querySelectorAll('.trailing-badge, .badge, .leading-container, gem-icon, mat-icon')
       .forEach(node => node.remove());
     if (this.matchesModelText(clone.textContent ?? '', model)) return true;
     return Array.from(clone.querySelectorAll('.sublabel, .label')).some(part =>
       this.matchesModelText(part.textContent ?? '', model)
     );
+  }
+
+  private matchesThinkingLevelItem(
+    item: HTMLElement | undefined,
+    level: 'low' | 'medium' | 'high'
+  ): boolean {
+    if (!item) return false;
+    const clone = item.cloneNode(true) as HTMLElement;
+    clone
+      .querySelectorAll('.trailing-badge, .badge, .leading-container, gem-icon, mat-icon')
+      .forEach(node => node.remove());
+    const labels = Array.from(clone.querySelectorAll('.label'));
+    if (labels.length > 0) {
+      return labels.some(node => this.parseThinkingLevelText(node.textContent ?? '') === level);
+    }
+    const ariaLabel = (item.getAttribute('aria-label') ?? '').trim();
+    if (ariaLabel) {
+      const exactAria = this.parseThinkingLevelText(ariaLabel);
+      if (exactAria) return exactAria === level;
+      const quotedAria = /[“"]([^“”"]+)[”"]\s*$/.exec(ariaLabel)?.[1];
+      if (quotedAria && this.parseThinkingLevelText(quotedAria)) {
+        return this.parseThinkingLevelText(quotedAria) === level;
+      }
+    }
+    const rawText = (clone.textContent ?? '').trim();
+    if (this.parseThinkingLevelText(rawText) === level) return true;
+    const directCandidates = Array.from(clone.children)
+      .filter(child => !child.classList.contains('sublabel'))
+      .map(child => (child.textContent ?? '').trim())
+      .filter(Boolean);
+    if (directCandidates.some(text => this.parseThinkingLevelText(text) === level)) return true;
+    const firstToken = /^([^\s/·,:：—-]+)(?:[\s/·,:：—-]|$)/.exec(rawText)?.[1] ?? '';
+    return this.parseThinkingLevelText(firstToken) === level;
+  }
+
+  private isThinkingLevelMenu(menu: HTMLElement): boolean {
+    if (menu.parentElement?.closest('gem-menu, [role="menu"]')) return true;
+    if (menu.id) {
+      const linkedTriggers = Array.from(
+        this.doc.querySelectorAll<HTMLElement>('gem-menu-item[value="thinking_level"], [role="menuitem"][value="thinking_level"]')
+      );
+      if (linkedTriggers.some(trigger => {
+        const ref = trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns');
+        return ref === menu.id;
+      })) {
+        return true;
+      }
+    }
+    const radios = Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]'));
+    if (radios.length > 0) {
+      const hasAnyModelItem = radios.some(
+        item => this.matchesModel(item, 'helium', true) || this.matchesModel(item, 'neon', true)
+      );
+      const allThinkingItems = radios.every(
+        item =>
+          this.matchesThinkingLevelItem(item, 'low') ||
+          this.matchesThinkingLevelItem(item, 'medium') ||
+          this.matchesThinkingLevelItem(item, 'high')
+      );
+      if (!hasAnyModelItem && allThinkingItems) return true;
+    }
+    return false;
+  }
+
+  private findMainModelMenu(button: HTMLElement): { menu: HTMLElement | null; ambiguous: boolean } {
+    const controls = button.getAttribute('aria-controls') || button.getAttribute('aria-owns');
+    if (controls) {
+      const linked = this.doc.getElementById(controls);
+      if (linked && isElementVisible(linked)) {
+        return { menu: linked, ambiguous: false };
+      }
+    }
+    const explicitMenus = Array.from(
+      this.doc.querySelectorAll<HTMLElement>('gem-menu[data-test-id="gem-mode-menu"]')
+    ).filter(candidate => isElementVisible(candidate) && !candidate.parentElement?.closest('gem-menu, [role="menu"]'));
+    if (explicitMenus.length > 1) return { menu: null, ambiguous: true };
+    if (explicitMenus.length === 1) return { menu: explicitMenus[0]!, ambiguous: false };
+
+    const menus = Array.from(
+      this.doc.querySelectorAll<HTMLElement>('gem-menu[role="menu"], [role="menu"]')
+    ).filter(candidate =>
+      isElementVisible(candidate) &&
+      candidate.querySelector('[role="menuitemradio"]') !== null &&
+      !this.isThinkingLevelMenu(candidate)
+    );
+    if (menus.length > 1) return { menu: null, ambiguous: true };
+    return { menu: menus[0] ?? null, ambiguous: false };
+  }
+
+  private belongsDirectlyToMenu(item: HTMLElement, menu: HTMLElement): boolean {
+    if (!menu.contains(item)) return false;
+    let node: HTMLElement | null = item.parentElement;
+    while (node && node !== menu) {
+      if (node.matches('gem-menu, [role="menu"]')) return false;
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  private findThinkingLevelTrigger(mainMenu: HTMLElement): {
+    trigger: HTMLElement | null;
+    ambiguous: boolean;
+  } {
+    const scoped = (el: HTMLElement) =>
+      isElementVisible(el) && this.belongsDirectlyToMenu(el, mainMenu);
+    const byValue = Array.from(
+      mainMenu.querySelectorAll<HTMLElement>('gem-menu-item[value="thinking_level"], [role="menuitem"][value="thinking_level"]')
+    ).filter(scoped);
+    if (byValue.length > 1) return { trigger: null, ambiguous: true };
+    if (byValue.length === 1) return { trigger: byValue[0]!, ambiguous: false };
+
+    const byLabel = Array.from(
+      mainMenu.querySelectorAll<HTMLElement>('gem-menu-item, [role="menuitem"]')
+    ).filter(el => {
+      if (!scoped(el)) return false;
+      const aria = (el.getAttribute('aria-label') ?? '').trim();
+      const labelEl = el.querySelector('.label');
+      const text = (labelEl?.textContent ?? this.readCleanElementText(el)).trim();
+      return /^(?:思考等级|thinking\s*level)$/i.test(text) || /^(?:思考等级|thinking\s*level)$/i.test(aria);
+    });
+    if (byLabel.length > 1) return { trigger: null, ambiguous: true };
+    return { trigger: byLabel[0] ?? null, ambiguous: false };
+  }
+
+  private findThinkingLevelSubmenu(trigger: HTMLElement, mainMenu: HTMLElement): HTMLElement | null {
+    const controls = trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns');
+    if (controls) {
+      const linked = this.doc.getElementById(controls);
+      if (linked && isElementVisible(linked)) return linked;
+    }
+    const nestedMenus = Array.from(
+      mainMenu.querySelectorAll<HTMLElement>('gem-menu[role="menu"], [role="menu"]')
+    ).filter(candidate => candidate !== mainMenu && isElementVisible(candidate));
+    if (nestedMenus.length === 1) return nestedMenus[0]!;
+    const externalMenus = Array.from(
+      this.doc.querySelectorAll<HTMLElement>('gem-menu[role="menu"], [role="menu"]')
+    ).filter(candidate =>
+      candidate !== mainMenu &&
+      isElementVisible(candidate) &&
+      this.isThinkingLevelMenu(candidate)
+    );
+    return externalMenus.length === 1 ? externalMenus[0]! : null;
+  }
+
+  private getVisibleModeMenus(): HTMLElement[] {
+    return Array.from(
+      this.doc.querySelectorAll<HTMLElement>('gem-menu[data-test-id="gem-mode-menu"], gem-menu[role="menu"], [role="menu"]')
+    ).filter(menu =>
+      isElementVisible(menu) &&
+      (menu.getAttribute('data-test-id') === 'gem-mode-menu' ||
+        menu.tagName.toLowerCase() === 'gem-menu' ||
+        menu.querySelector('[role="menuitemradio"]') !== null)
+    );
+  }
+
+  private hasOpenModeMenus(button: HTMLElement | undefined): boolean {
+    if (button?.getAttribute('aria-expanded') === 'true') return true;
+    const controls = button?.getAttribute('aria-controls') || button?.getAttribute('aria-owns');
+    if (controls) {
+      const linked = this.doc.getElementById(controls);
+      if (linked && isElementVisible(linked)) return true;
+    }
+    const expandedTriggers = Array.from(
+      this.doc.querySelectorAll<HTMLElement>('gem-menu-item[value="thinking_level"][aria-expanded="true"], [role="menuitem"][value="thinking_level"][aria-expanded="true"]')
+    ).filter(isElementVisible);
+    if (expandedTriggers.length > 0) return true;
+    return this.getVisibleModeMenus().length > 0;
+  }
+
+  private dispatchEscapeOnMenus(button: HTMLElement | undefined): void {
+    const view = this.doc.defaultView;
+    const KeyEventCtor = view?.KeyboardEvent ?? KeyboardEvent;
+    const makeEsc = () =>
+      new KeyEventCtor('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true
+      });
+    const visibleMenus = this.getVisibleModeMenus();
+    // Close nested submenu first when present.
+    const nested = visibleMenus.find(menu => menu.parentElement?.closest('gem-menu, [role="menu"]'));
+    if (nested) {
+      nested.dispatchEvent(makeEsc());
+    } else if (visibleMenus[0]) {
+      visibleMenus[0].dispatchEvent(makeEsc());
+    } else if (button) {
+      button.dispatchEvent(makeEsc());
+    }
+    if (this.hasOpenModeMenus(button)) {
+      this.doc.dispatchEvent(makeEsc());
+    }
+  }
+
+  private async ensureMenusClosed(
+    button: HTMLElement | undefined,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (!this.hasOpenModeMenus(button)) return true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      this.dispatchEscapeOnMenus(button);
+      if (!this.hasOpenModeMenus(button)) return true;
+      await sleep(50, signal);
+      if (!this.hasOpenModeMenus(button)) return true;
+    }
+    return !this.hasOpenModeMenus(button);
   }
 
   private extractUserQueryText(turn: Element | undefined): string {
@@ -641,8 +931,9 @@ export class GeminiAdapter {
   }
 
   private async selectModel(route: GeminiRoute, signal: AbortSignal): Promise<void> {
-    const model = route.switchModel;
-    if (!model) return;
+    const targetModel = route.switchModel;
+    const targetLevel = route.thinkingLevel;
+    if (!targetModel && !targetLevel) return;
     const unsupported = (reason: string, extra?: Record<string, unknown>) =>
       new GeminiAdapterError('MODEL_SWITCH_UNSUPPORTED', '无法唯一确认模型菜单或目标选项', {
         ...this.inspectRouteState(route, 'model_switch').diagnostics,
@@ -651,74 +942,209 @@ export class GeminiAdapter {
       });
     const verify = () => {
       if (signal.aborted) throw new GeminiAdapterError('CANCELLED', '任务已取消');
-      if (!route.id || pageId(this.getUrl(), route.accountIndex) !== route.id ||
-          !this.getAssistantMessages().length || this.isStopButtonVisible()) {
+      const urlMatched = pageId(this.getUrl(), route.accountIndex) === route.id;
+      const stopVisible = this.isStopButtonVisible();
+      const assistantCount = this.getAssistantMessages().length;
+      const userQueryCount = this.doc.querySelectorAll('user-query').length;
+      const historyInvalid = route.id
+        ? assistantCount === 0
+        : assistantCount > 0 || userQueryCount > 0;
+      if (!urlMatched || stopVisible || historyInvalid) {
         const snap = this.inspectRouteState(route, 'model_switch');
-        const reason = !route.id || !snap.urlMatched
+        const reason = !urlMatched
           ? 'url_changed'
-          : snap.hasStopButton
+          : stopVisible
             ? 'stop_button_visible'
-            : 'conversation_history_empty';
+            : route.id
+              ? 'conversation_history_empty'
+              : userQueryCount > 0
+                ? 'unexpected_user_query'
+                : 'unexpected_history_on_new_chat';
         throw new GeminiAdapterError('CONVERSATION_NAVIGATION_FAILED', '切换模型时对话发生变化', {
           ...snap.diagnostics,
           reason
         });
       }
     };
+    const matchesTargetModel = (btn: HTMLElement | undefined) =>
+      !targetModel || (Boolean(btn) && this.parseModelButtonState(btn).primary === targetModel);
+    const matchesTargetLevel = (btn: HTMLElement | undefined) =>
+      !targetLevel || (Boolean(btn) && this.parseModelButtonState(btn).thinkingLevel === targetLevel);
+
     verify();
-    const button = this.modelButton();
-    if (!button || !isButtonEnabled(button)) {
-      throw unsupported(!button ? 'model_button_missing' : 'model_button_disabled', {
-        modelButtonDisabled: button ? !isButtonEnabled(button) : null
+    const initialButton = this.modelButton();
+    if (!initialButton || !isButtonEnabled(initialButton)) {
+      throw unsupported(!initialButton ? 'model_button_missing' : 'model_button_disabled', {
+        modelButtonDisabled: initialButton ? !isButtonEnabled(initialButton) : null
       });
     }
-    if (this.matchesModel(button, model)) return;
-    if (button.getAttribute('aria-expanded') !== 'true') reliableClick(button);
-    const deadline = Date.now() + 3000;
-    let selected = false;
-    while (Date.now() < deadline) {
-      await sleep(100, signal);
-      verify();
-      if (selected) {
-        if (this.matchesModel(this.modelButton(), model)) return;
-        continue;
+    if (matchesTargetModel(initialButton) && matchesTargetLevel(initialButton)) return;
+
+    try {
+      // Step (a): switch primary mode if requested and not yet matched.
+      if (targetModel && !matchesTargetModel(this.modelButton())) {
+        const btn = this.modelButton();
+        if (!btn || !isButtonEnabled(btn)) {
+          throw unsupported(!btn ? 'model_button_missing' : 'model_button_disabled', {
+            modelButtonDisabled: btn ? !isButtonEnabled(btn) : null
+          });
+        }
+        if (btn.getAttribute('aria-expanded') !== 'true') reliableClick(btn);
+        const deadline = Date.now() + 3000;
+        let selected = false;
+        while (Date.now() < deadline) {
+          await sleep(100, signal);
+          verify();
+          if (selected) {
+            if (matchesTargetModel(this.modelButton())) break;
+            continue;
+          }
+          const currentBtn = this.modelButton();
+          if (!currentBtn) continue;
+          const menuHit = this.findMainModelMenu(currentBtn);
+          if (menuHit.ambiguous) throw unsupported('model_menu_ambiguous', { menuFound: true });
+          const menu = menuHit.menu;
+          if (!menu) continue;
+          const items = Array.from(menu.querySelectorAll<HTMLElement>(
+            '[role="menuitem"], [role="menuitemradio"], [role="option"]'
+          )).filter(item =>
+            isElementVisible(item) &&
+            this.belongsDirectlyToMenu(item, menu) &&
+            this.matchesModel(item, targetModel, true)
+          );
+          if (!items.length) continue;
+          const item = items[0];
+          if (items.length !== 1 || !item || !isButtonEnabled(item) || item.closest('a')) {
+            throw unsupported(
+              items.length !== 1 ? 'model_item_ambiguous' : 'model_item_disabled',
+              { menuFound: true, menuItemCount: items.length, menuItemDisabled: item ? !isButtonEnabled(item) : null }
+            );
+          }
+          reliableClick(item);
+          selected = true;
+        }
+        if (!selected) throw unsupported('model_menu_timeout', { selected: false });
+        if (!matchesTargetModel(this.modelButton())) {
+          throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '模型选择后未能确认当前模型', {
+            ...this.inspectRouteState(route, 'model_switch').diagnostics,
+            reason: 'model_confirm_timeout',
+            selected: true
+          });
+        }
       }
-      const controls = button.getAttribute('aria-controls') || button.getAttribute('aria-owns');
-      let menu: HTMLElement | null = null;
-      if (controls) {
-        const linked = this.doc.getElementById(controls);
-        if (linked && isElementVisible(linked)) menu = linked;
-      } else {
-        const menus = Array.from(
-          this.doc.querySelectorAll<HTMLElement>('gem-menu[role="menu"], [role="menu"]')
-        ).filter(candidate =>
-          isElementVisible(candidate) &&
-          candidate.querySelector('[role="menuitemradio"]') !== null
-        );
-        if (menus.length > 1) throw unsupported('model_menu_ambiguous', { menuFound: true });
-        menu = menus[0] ?? null;
+
+      // Step (b): switch thinking level if requested and not yet matched.
+      if (targetLevel && !matchesTargetLevel(this.modelButton())) {
+        const btn = this.modelButton();
+        if (!btn || !isButtonEnabled(btn)) {
+          throw unsupported(!btn ? 'model_button_missing' : 'model_button_disabled', {
+            modelButtonDisabled: btn ? !isButtonEnabled(btn) : null
+          });
+        }
+        const alreadyOpen = this.findMainModelMenu(btn).menu !== null;
+        if (!alreadyOpen && btn.getAttribute('aria-expanded') !== 'true') {
+          reliableClick(btn);
+        }
+        const deadline = Date.now() + 3000;
+        let mainMenuSeen = alreadyOpen;
+        let triggerSeen = false;
+        let triggerRevealed = false;
+        let submenuSeen = false;
+        let levelSelected = false;
+        while (Date.now() < deadline) {
+          await sleep(100, signal);
+          verify();
+          if (levelSelected) {
+            if (matchesTargetLevel(this.modelButton())) break;
+            continue;
+          }
+          const currentBtn = this.modelButton();
+          if (!currentBtn) continue;
+          const menuHit = this.findMainModelMenu(currentBtn);
+          if (menuHit.ambiguous) throw unsupported('model_menu_ambiguous', { menuFound: true });
+          const mainMenu = menuHit.menu;
+          if (!mainMenu) continue;
+          mainMenuSeen = true;
+
+          const triggerHit = this.findThinkingLevelTrigger(mainMenu);
+          if (triggerHit.ambiguous) {
+            throw unsupported('thinking_level_trigger_ambiguous', { menuFound: true });
+          }
+          const trigger = triggerHit.trigger;
+          if (!trigger) continue;
+          triggerSeen = true;
+          if (!isButtonEnabled(trigger)) {
+            throw unsupported('thinking_level_trigger_disabled', { menuFound: true });
+          }
+
+          const submenu = this.findThinkingLevelSubmenu(trigger, mainMenu);
+          if (!submenu) {
+            if (!triggerRevealed && trigger.getAttribute('aria-expanded') !== 'true') {
+              trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+              if (!this.findThinkingLevelSubmenu(trigger, mainMenu) &&
+                  trigger.getAttribute('aria-expanded') !== 'true') {
+                reliableClick(trigger);
+              }
+              triggerRevealed = true;
+            }
+            continue;
+          }
+          submenuSeen = true;
+
+          const items = Array.from(submenu.querySelectorAll<HTMLElement>(
+            '[role="menuitemradio"], [role="menuitem"], [role="option"]'
+          )).filter(item =>
+            isElementVisible(item) &&
+            this.belongsDirectlyToMenu(item, submenu) &&
+            this.matchesThinkingLevelItem(item, targetLevel)
+          );
+          if (!items.length) continue;
+          const item = items[0];
+          if (items.length !== 1 || !item || !isButtonEnabled(item) || item.closest('a')) {
+            throw unsupported(
+              items.length !== 1 ? 'thinking_level_item_ambiguous' : 'thinking_level_item_disabled',
+              { menuFound: true, menuItemCount: items.length, menuItemDisabled: item ? !isButtonEnabled(item) : null }
+            );
+          }
+          reliableClick(item);
+          levelSelected = true;
+        }
+        if (!levelSelected) {
+          const timeoutReason = !mainMenuSeen
+            ? 'model_menu_timeout'
+            : !triggerSeen
+              ? 'thinking_level_trigger_missing'
+              : !submenuSeen
+                ? 'thinking_level_menu_timeout'
+                : 'thinking_level_item_missing';
+          throw unsupported(timeoutReason, { selected: false, menuFound: mainMenuSeen });
+        }
+        if (!matchesTargetLevel(this.modelButton())) {
+          throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '思考等级选择后未能确认当前等级', {
+            ...this.inspectRouteState(route, 'model_switch').diagnostics,
+            reason: 'thinking_level_confirm_timeout',
+            selected: true
+          });
+        }
       }
-      if (!menu) continue;
-      const items = Array.from(menu.querySelectorAll<HTMLElement>(
-        '[role="menuitem"], [role="menuitemradio"], [role="option"]'
-      )).filter(item => isElementVisible(item) && this.matchesModel(item, model, true));
-      if (!items.length) continue;
-      const item = items[0];
-      if (items.length !== 1 || !item || !isButtonEnabled(item) || item.closest('a')) {
-        throw unsupported(
-          items.length !== 1 ? 'model_item_ambiguous' : 'model_item_disabled',
-          { menuFound: true, menuItemCount: items.length, menuItemDisabled: item ? !isButtonEnabled(item) : null }
-        );
+
+      // Step (c): ensure menus are closed before prompt injection.
+      const closed = await this.ensureMenusClosed(this.modelButton(), signal);
+      if (!closed) {
+        throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '切换完成后无法关闭模式选择菜单', {
+          ...this.inspectRouteState(route, 'model_switch').diagnostics,
+          reason: 'menu_close_timeout'
+        });
       }
-      reliableClick(item);
-      selected = true;
+    } catch (err) {
+      // Best-effort synchronous Escape cleanup on any failure/timeout/cancel.
+      try {
+        this.dispatchEscapeOnMenus(this.modelButton());
+      } catch {
+        // Never mask the original switching error.
+      }
+      throw err;
     }
-    if (!selected) throw unsupported('model_menu_timeout', { selected: false });
-    throw new GeminiAdapterError('MODEL_SWITCH_FAILED', '模型选择后未能确认当前模型', {
-      ...this.inspectRouteState(route, 'model_switch').diagnostics,
-      reason: 'model_confirm_timeout',
-      selected: true
-    });
   }
 
   private getAssistantMessages(): HTMLElement[] {
@@ -928,7 +1354,7 @@ export class GeminiAdapter {
       }
     }
 
-    if (route?.switchModel) {
+    if (route?.switchModel || route?.thinkingLevel) {
       const input = readyInput('pre_model_switch');
       if (!input) {
         throw this.createRouteReadinessError(route, 'pre_model_switch', undefined, prompt);
@@ -1177,7 +1603,7 @@ export class GeminiAdapter {
           });
         }
       }
-      if (route?.switchModel && !this.matchesModel(this.modelButton(), route.switchModel)) {
+      if ((route?.switchModel || route?.thinkingLevel) && !this.matchesRouteModel(this.modelButton(), route)) {
         const snap = this.inspectRouteState(route, 'pre_submit', prompt);
         const rawDraft = inputHit.element.isConnected ? readInputText(inputHit.element) : null;
         const draftCleared = cleanupUnsubmitted();

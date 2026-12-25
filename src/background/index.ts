@@ -40,7 +40,13 @@ const localBridge = new LocalBridgeClient({
       conversationId: `local:${req.requestId}`,
       prompt: req.prompt,
       trigger: 'local_bridge',
-      route: { id: req.targetId, switchModel: req.switchModel, accountIndex: req.accountIndex ?? 0, preferPopup: req.preferPopup },
+      route: {
+        id: req.targetId,
+        switchModel: req.switchModel,
+        ...(req.thinkingLevel !== undefined ? { thinkingLevel: req.thinkingLevel } : {}),
+        accountIndex: req.accountIndex ?? 0,
+        preferPopup: req.preferPopup
+      },
       newChat: req.newChat,
       timeoutMs: req.timeoutMs
     });

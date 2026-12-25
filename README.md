@@ -39,7 +39,7 @@ for name in ["Muse-X选题参谋", "Muse-AI工具雷达", "Muse-深度研究"]:
 
 Muse 是否透传自定义字段须在实际连接器确认。三个固定任务建议各配专属 Base URL，分别使用 `/muse/x/v1`、`/muse/radar/v1`、`/muse/research/v1`。专属路径锁定任务，省略 `task_name` 仍会查映射，禁止另传 `conversation` 或冲突任务名。模型名和提示词不参与任务选择。
 
-`model` 精确填 `氦`、`Helium` 或 `Neon` 时只在已经绑定的目标内选择并复核网页标签。未绑定或要求另开对话返回 `MODEL_REQUIRES_CONVERSATION`。没有可验证的菜单、唯一选项或生效标签会报 `MODEL_SWITCH_UNSUPPORTED` 或 `MODEL_SWITCH_FAILED`。普通 `gemini-web` 沿用当前模型，`gemini-web-thinking` 仅保留原超时语义。菜单切换只在隔离 DOM 通过，实际账号的网页是否提供这些标签尚待验证。
+`model` 接受 `氦`/`Helium`、`Neon` 以及复合别名（如 `"helium high"`、`"helium-high"`、`"氦高"`、`"氦 高"`、`"neon high"`），也可同时传可选顶层字段 `thinking_level`（`low`/`低`、`medium`/`中`、`high`/`高`）。已绑定对话与显式 `new_chat: true` 均支持切换并复核网页标签；未绑定冷启动默认对话（`muse-default.json` 尚未建立）仍返回 `MODEL_REQUIRES_CONVERSATION`，以避免创建结果未知时触发 `CONVERSATION_PENDING`。对于显式 `new_chat: true` 且调用方省略 `model` 时，若扩展声明支持 `fixedNewChatModelSwitch`，默认自动切换到 `config.json` 中的 `defaultNewChatModel` / `defaultNewChatThinkingLevel`（环境变量 `GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL` / `GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL` 可覆盖；均未配置时默认为 `helium` + `high`；设为 `null` 或空字符串可禁用默认切换）；旧扩展未声明该能力时会自动跳过默认切换并记录警告，显式指定则明确报错。没有可验证的菜单、唯一选项或生效标签会报 `MODEL_SWITCH_UNSUPPORTED` 或 `MODEL_SWITCH_FAILED`。普通 `gemini-web` 沿用当前模型，`gemini-web-thinking` 仅保留原超时语义。
 
 首次通用请求在串行派发时独占创建 `muse-default.json`。页面出现实际 ID 和对应用户消息后即原子替换为 `{"id":"<真实 ID>","accountIndex":0}`，无需等待附件。崩溃或超时导致创建结果未知时，保留 pending 并返回 `CONVERSATION_PENDING`。暂停派发并确认无在途任务，在网页核对账号、首条消息和真实 URL 后手动写入上述绑定。仅在确认完全未创建时才移走 pending 文件重试。配置损坏时先备份修复，勿直接删除绑定。
 

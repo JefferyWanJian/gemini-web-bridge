@@ -1,4 +1,5 @@
 import type { AttachmentPayload, UploadTransferPayload } from './attachments';
+import type { GeminiModelMode, GeminiThinkingLevel } from './conversation';
 import { AttachmentStatus, BridgeErrorCode, CompletionGateDiagnostics } from './types';
 
 export type DaemonToExtensionMessage =
@@ -11,7 +12,8 @@ export type DaemonToExtensionMessage =
       requestId: string;
       prompt: string;
       targetId: string | null;
-      switchModel?: 'helium' | 'neon';
+      switchModel?: GeminiModelMode;
+      thinkingLevel?: GeminiThinkingLevel;
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
@@ -43,6 +45,7 @@ export type ExtensionToDaemonMessage =
       type: 'HELLO';
       fixedConversations: true;
       fixedModelSwitch: true;
+      fixedNewChatModelSwitch?: boolean;
       supportsFileUpload?: boolean;
       extensionVersion: string;
     }

@@ -17,6 +17,8 @@ const ENV_KEYS = [
   'GEMINI_BRIDGE_CONFIG_DIR',
   'GEMINI_BRIDGE_CONFIG_PATH',
   'GEMINI_BRIDGE_PUBLIC_BASE_URL',
+  'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL',
+  'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL',
   'GEMINI_BRIDGE_FILES_DIR'
 ] as const;
 
@@ -281,5 +283,101 @@ describe('persistent non-sensitive bridge config', () => {
         });
       }
     }
+  });
+
+  it('supports defaultNewChatModel and defaultNewChatThinkingLevel allowlist, precedence, null/empty disable, and env persistence', () => {
+    const dir = makeTempDir();
+    // Unset everywhere falls back to built-in defaults helium + high.
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBe('helium');
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBe('high');
+    expect(configMod.resolveDefaultNewChatSettings({ configDir: dir })).toMatchObject({
+      model: 'helium',
+      thinkingLevel: 'high',
+      modelSource: 'default',
+      thinkingLevelSource: 'default',
+      hasExplicitThinkingLevel: false
+    });
+
+    // Save allowlisted keys; unknown keys are stripped.
+    const saved = configMod.saveBridgeConfig(
+      {
+        publicBaseUrl: `${PUBLIC_BASE_URL}/`,
+        defaultNewChatModel: 'Neon',
+        defaultNewChatThinkingLevel: '中',
+        token: 'must-never-persist'
+      },
+      { configDir: dir }
+    );
+    expect(saved).toEqual({
+      publicBaseUrl: PUBLIC_BASE_URL,
+      defaultNewChatModel: 'neon',
+      defaultNewChatThinkingLevel: 'medium'
+    });
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBe('neon');
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBe('medium');
+
+    // env overrides config.json
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL = '氦';
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL = 'low';
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBe('helium');
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBe('low');
+
+    // option overrides env
+    expect(
+      configMod.resolveDefaultNewChatModel({ configDir: dir, defaultNewChatModel: 'neon' })
+    ).toBe('neon');
+    expect(
+      configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir, defaultNewChatThinkingLevel: 'high' })
+    ).toBe('high');
+
+    // null and empty string explicitly disable defaults at every layer
+    expect(
+      configMod.resolveDefaultNewChatModel({ configDir: dir, defaultNewChatModel: null })
+    ).toBeNull();
+    expect(
+      configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir, defaultNewChatThinkingLevel: '' })
+    ).toBeNull();
+
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL = '';
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL = '   ';
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBeNull();
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBeNull();
+
+    delete process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL;
+    delete process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL;
+
+    configMod.saveBridgeConfig(
+      { publicBaseUrl: PUBLIC_BASE_URL, defaultNewChatModel: null, defaultNewChatThinkingLevel: '' },
+      { configDir: dir }
+    );
+    expect(configMod.loadBridgeConfig({ configDir: dir })).toEqual({
+      publicBaseUrl: PUBLIC_BASE_URL,
+      defaultNewChatModel: null,
+      defaultNewChatThinkingLevel: null
+    });
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBeNull();
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBeNull();
+
+    // persistPublicBaseUrlFromEnv preserves defaultNewChatModel/ThinkingLevel
+    process.env.GEMINI_BRIDGE_PUBLIC_BASE_URL = 'https://new-url.example.test:8443/';
+    configMod.persistPublicBaseUrlFromEnv({ configDir: dir });
+    expect(configMod.loadBridgeConfig({ configDir: dir })).toEqual({
+      publicBaseUrl: 'https://new-url.example.test:8443',
+      defaultNewChatModel: null,
+      defaultNewChatThinkingLevel: null
+    });
+
+    // Malformed values are ignored rather than crashing
+    writeFileSync(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        publicBaseUrl: 'javascript:alert(1)',
+        defaultNewChatModel: 'carbon',
+        defaultNewChatThinkingLevel: 'extreme'
+      })
+    );
+    expect(configMod.loadBridgeConfig({ configDir: dir })).toEqual({});
+    expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBe('helium');
+    expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBe('high');
   });
 });

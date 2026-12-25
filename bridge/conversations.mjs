@@ -26,25 +26,77 @@ export const museTasks = Object.freeze({
   research: 'Muse-深度研究'
 });
 
+function parseThinkingLevelAlias(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '低' || trimmed === 'low') return 'low';
+  if (trimmed === '中' || trimmed === 'medium') return 'medium';
+  if (trimmed === '高' || trimmed === 'high') return 'high';
+  return undefined;
+}
+
+function parseModelAlias(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return { switchModel: undefined, thinkingLevel: undefined, recognized: true };
+  const singleMatch = /^(?:gemini[\s_-]*)?(氦|helium|neon)$/i.exec(trimmed);
+  if (singleMatch) {
+    const mode = singleMatch[1].toLowerCase();
+    return {
+      switchModel: mode === 'neon' ? 'neon' : 'helium',
+      thinkingLevel: undefined,
+      recognized: true
+    };
+  }
+  const compoundMatch =
+    /^(?:gemini[\s_-]*)?(氦|helium|neon)(?:[\s_-]+|(?<=氦)|(?=[低中高]))(低|中|高|low|medium|high)$/i.exec(trimmed);
+  if (compoundMatch) {
+    const mode = compoundMatch[1].toLowerCase();
+    return {
+      switchModel: mode === 'neon' ? 'neon' : 'helium',
+      thinkingLevel: parseThinkingLevelAlias(compoundMatch[2]),
+      recognized: true
+    };
+  }
+  return { switchModel: undefined, thinkingLevel: undefined, recognized: false };
+}
+
 export function parseRoute(body, pinnedName) {
   if (pinnedName && (body.conversation !== undefined ||
       (body.task_name !== undefined && body.task_name !== pinnedName))) fail('CONVERSATION_ROUTE_CONFLICT');
   const name = pinnedName ?? body.task_name;
-  const model = typeof body.model === 'string' ? body.model.trim().toLowerCase() : '';
-  const switchModel = /^(氦|helium)$/.test(model) ? 'helium' : model === 'neon' ? 'neon' : undefined;
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  const parsedModel = parseModelAlias(model);
+  const switchModel = parsedModel.switchModel;
+  const rawThinking = body.thinking_level;
+  let explicitThinking;
+  if (rawThinking !== undefined && rawThinking !== null) {
+    if (typeof rawThinking !== 'string') fail('MODEL_SWITCH_UNSUPPORTED', 422);
+    if (rawThinking.trim()) {
+      explicitThinking = parseThinkingLevelAlias(rawThinking);
+      if (!explicitThinking) fail('MODEL_SWITCH_UNSUPPORTED', 422);
+    }
+  }
   const account = body.account_index;
   if (account != null && (!Number.isInteger(account) || account < 0 || account > 9999)) {
     fail('INVALID_ACCOUNT');
   }
-  if (!switchModel && /氦|helium|neon/i.test(model)) {
+  if (!switchModel && /氦|helium|neon|thinking_level/i.test(model)) {
     fail('MODEL_SWITCH_UNSUPPORTED', 422);
   }
-  if (body.conversation !== undefined) return { ...target(body.conversation, account), switchModel };
+  if (parsedModel.thinkingLevel && explicitThinking && parsedModel.thinkingLevel !== explicitThinking) {
+    fail('MODEL_SWITCH_UNSUPPORTED', 422);
+  }
+  const thinkingLevel = explicitThinking ?? parsedModel.thinkingLevel;
+  const modelFields = {
+    switchModel,
+    ...(thinkingLevel ? { thinkingLevel } : {})
+  };
+  if (body.conversation !== undefined) return { ...target(body.conversation, account), ...modelFields };
   if (name !== undefined) {
     if (typeof name !== 'string' || !name.trim()) fail('INVALID_TASK_NAME');
-    return { name, account, switchModel };
+    return { name, account, ...modelFields };
   }
-  return { fresh: body.new_chat === true, account, switchModel };
+  return { fresh: body.new_chat === true, account, ...modelFields };
 }
 
 // Resolve only at dispatch, after the previous request had a chance to bind.
@@ -63,7 +115,6 @@ export function conversationStore(options) {
   }
   function resolve(route, owner) {
     if (route.id) return route;
-    if (route.switchModel && route.fresh) fail('MODEL_REQUIRES_CONVERSATION', 422);
     if (route.fresh) return { id: null, accountIndex: route.account ?? 0 };
     if (route.name && route.name !== 'Muse 通用') {
       const path = join(dir, 'conversations.json');
@@ -79,7 +130,7 @@ export function conversationStore(options) {
       if (route.account != null && route.account !== state.accountIndex) fail('CONVERSATION_ACCOUNT_MISMATCH');
       return target(state.id, state.accountIndex);
     }
-    if (route.switchModel) fail('MODEL_REQUIRES_CONVERSATION', 422);
+    if (route.switchModel || route.thinkingLevel) fail('MODEL_REQUIRES_CONVERSATION', 422);
     const accountIndex = route.account ?? 0;
     const pending = { pending: owner, accountIndex };
     if (!memory) {

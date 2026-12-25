@@ -5,7 +5,11 @@ import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs';
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
-import { persistPublicBaseUrlFromEnv, resolvePublicBaseUrl } from './bridge-config.mjs';
+import {
+  persistPublicBaseUrlFromEnv,
+  resolveDefaultNewChatSettings,
+  resolvePublicBaseUrl
+} from './bridge-config.mjs';
 import { createCircuitBreaker } from './circuit-breaker.mjs';
 import {
   createEventBus,
@@ -508,7 +512,10 @@ export function createBridgeDaemon(options = {}) {
   const conversations = conversationStore(options);
   let routingReady = false;
   let supportsModelSwitch = false;
+  let supportsNewChatModelSwitch = false;
   let supportsFileUpload = false;
+  const skipConfigFile = Boolean(options.ephemeral && !options.configDir && !options.configPath);
+  const configResolveOptions = skipConfigFile ? { ...options, skipConfigFile: true } : options;
   const authConfig = ensureAuthConfig(options);
   const authTokenFingerprint = createHash('sha256')
     .update(String(authConfig.token || ''))
@@ -1455,6 +1462,16 @@ export function createBridgeDaemon(options = {}) {
       if (!routingReady) throw Object.assign(new Error('Upgrade Gemini extension'), {
         code: 'CONVERSATION_PROTOCOL_REQUIRED', statusCode: 503
       });
+      if (next.route.fresh && (next.route.switchModel || next.route.thinkingLevel) && !supportsNewChatModelSwitch) {
+        throw Object.assign(new Error('Upgrade extension for new_chat model and thinking_level switching'), {
+          code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
+        });
+      }
+      if (next.route.thinkingLevel && !supportsNewChatModelSwitch) {
+        throw Object.assign(new Error('Upgrade extension for thinking_level switching'), {
+          code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
+        });
+      }
       if (next.route.switchModel && !supportsModelSwitch) {
         throw Object.assign(new Error('Upgrade extension for model switching'), {
           code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
@@ -1471,6 +1488,26 @@ export function createBridgeDaemon(options = {}) {
     } catch (error) {
       finishActiveRequest({ ok: false, error });
       return;
+    }
+    let effectiveSwitchModel = next.route.switchModel;
+    let effectiveThinkingLevel = next.route.thinkingLevel;
+    if (next.route.fresh === true && !next.modelExplicit) {
+      const defaults = resolveDefaultNewChatSettings(configResolveOptions);
+      const defaultModel = effectiveSwitchModel === undefined ? defaults.model : null;
+      const shouldApplyDefaultThinking =
+        effectiveThinkingLevel === undefined &&
+        (defaults.model !== null || defaults.hasExplicitThinkingLevel);
+      const defaultThinkingLevel = shouldApplyDefaultThinking ? defaults.thinkingLevel : null;
+      if (defaultModel || defaultThinkingLevel) {
+        if (supportsNewChatModelSwitch) {
+          if (defaultModel) effectiveSwitchModel = defaultModel;
+          if (defaultThinkingLevel) effectiveThinkingLevel = defaultThinkingLevel;
+        } else {
+          logger(
+            `[GeminiWebBridge] Skipping new_chat default model switching (${defaultModel ?? 'none'}/${defaultThinkingLevel ?? 'none'}) because connected extension lacks fixedNewChatModelSwitch`
+          );
+        }
+      }
     }
     lastDispatchAt = Date.now();
     next.dispatchedAt = lastDispatchAt;
@@ -1597,7 +1634,8 @@ export function createBridgeDaemon(options = {}) {
       prompt: next.prompt,
       newChat: !next.binding.id,
       targetId: next.binding.id,
-      switchModel: next.route.switchModel,
+      switchModel: effectiveSwitchModel,
+      ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
       accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true,
       timeoutMs: next.timeoutMs,
@@ -1646,6 +1684,7 @@ export function createBridgeDaemon(options = {}) {
   function enqueueGeminiRequest({
     prompt,
     route,
+    modelExplicit = false,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     onChunk,
     onQueued,
@@ -1707,6 +1746,7 @@ export function createBridgeDaemon(options = {}) {
         taskName,
         prompt,
         route,
+        modelExplicit: Boolean(modelExplicit),
         timeoutMs: clampedTimeout,
         preferPopup,
         fileIds,
@@ -1761,6 +1801,7 @@ export function createBridgeDaemon(options = {}) {
       case 'HELLO':
         routingReady = msg.fixedConversations === true;
         supportsModelSwitch = msg.fixedModelSwitch === true;
+        supportsNewChatModelSwitch = msg.fixedNewChatModelSwitch === true;
         supportsFileUpload = msg.supportsFileUpload === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
@@ -2086,6 +2127,8 @@ export function createBridgeDaemon(options = {}) {
       extensionStale: transportOpen && !healthy,
       extensionVersion,
       fixedConversations: routingReady && isExtensionHealthy(),
+      fixedModelSwitch: supportsModelSwitch && isExtensionHealthy(),
+      fixedNewChatModelSwitch: supportsNewChatModelSwitch && isExtensionHealthy(),
       supportsFileUpload: supportsFileUpload && isExtensionHealthy(),
       extensionLastSeenAgeMs:
         extensionLastSeenAt === null ? null : Math.max(0, now - extensionLastSeenAt),
@@ -2499,6 +2542,7 @@ export function createBridgeDaemon(options = {}) {
           ...(effectiveAccount !== undefined ? { account_index: effectiveAccount } : {})
         };
         const route = parseRoute(routeBody);
+        const modelExplicit = typeof body.model === 'string' && body.model.trim().length > 0;
         const channel = sanitizeShortLabel(body.channel, 64);
         const taskName = sanitizeShortLabel(route.name, 128);
         const timeoutMs = resolveRequestTimeoutMs({
@@ -2589,6 +2633,7 @@ export function createBridgeDaemon(options = {}) {
           taskName,
           prompt,
           route,
+          modelExplicit,
           timeoutMs,
           preferPopup,
           fileIds,
@@ -2768,6 +2813,7 @@ export function createBridgeDaemon(options = {}) {
           }
         }
         const route = parseRoute(body);
+        const modelExplicit = typeof body.model === 'string' && body.model.trim().length > 0;
         const channel = sanitizeShortLabel(body.channel, 64);
         const taskName = sanitizeShortLabel(route.name, 128);
         const timeoutMs = resolveRequestTimeoutMs({
@@ -2836,6 +2882,7 @@ export function createBridgeDaemon(options = {}) {
         const result = await enqueueGeminiRequest({
           prompt,
           route,
+          modelExplicit,
           channel,
           taskName,
           timeoutMs,
@@ -2905,6 +2952,7 @@ export function createBridgeDaemon(options = {}) {
         const created = Math.floor(Date.now() / 1000);
         const stream = Boolean(body.stream);
         const route = parseRoute(body, scoped ? museTasks[scoped[1]] : undefined);
+        const modelExplicit = typeof body.model === 'string' && body.model.trim().length > 0;
         const timeoutMs = resolveRequestTimeoutMs({
           explicitTimeoutMs: body.timeout_ms,
           model,
@@ -2919,6 +2967,7 @@ export function createBridgeDaemon(options = {}) {
           const result = await enqueueGeminiRequest({
             prompt,
             route,
+            modelExplicit,
             timeoutMs,
             failIfBusy,
             fileIds,
@@ -2994,6 +3043,7 @@ export function createBridgeDaemon(options = {}) {
         const promise = enqueueGeminiRequest({
           prompt,
           route,
+          modelExplicit,
           timeoutMs,
           failIfBusy,
           fileIds,
@@ -3101,6 +3151,7 @@ export function createBridgeDaemon(options = {}) {
     }
     routingReady = false;
     supportsModelSwitch = false;
+    supportsNewChatModelSwitch = false;
     supportsFileUpload = false;
     extensionWs = ws;
     extensionStale = false;

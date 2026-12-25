@@ -1,6 +1,10 @@
+export type GeminiModelMode = 'helium' | 'neon';
+export type GeminiThinkingLevel = 'low' | 'medium' | 'high';
+
 export interface GeminiRoute {
   id: string | null;
-  switchModel?: 'helium' | 'neon';
+  switchModel?: GeminiModelMode;
+  thinkingLevel?: GeminiThinkingLevel;
   accountIndex: number;
   preferPopup?: boolean;
 }

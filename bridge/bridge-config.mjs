@@ -4,10 +4,13 @@ import { dirname, join } from 'node:path';
 
 /**
  * Non-sensitive bridge configuration (separate from Token credentials in
- * auth.json). Currently stores only `publicBaseUrl`, used to build attachment
- * download URLs that are reachable by remote callers such as Muse through the
- * existing Tailscale Serve port.
+ * auth.json). Allowlisted keys:
+ *   - `publicBaseUrl`: reachable base URL for attachment downloads
+ *   - `defaultNewChatModel`: "helium" | "neon" | null (null disables default)
+ *   - `defaultNewChatThinkingLevel`: "low" | "medium" | "high" | null (null disables default)
  */
+export const DEFAULT_NEW_CHAT_MODEL = 'helium';
+export const DEFAULT_NEW_CHAT_THINKING_LEVEL = 'high';
 export function getBridgeConfigDir(options = {}) {
   return (
     options.configDir ||
@@ -42,6 +45,29 @@ export function normalizePublicBaseUrl(raw) {
   }
 }
 
+export function normalizeDefaultNewChatModel(raw) {
+  if (raw === undefined) return { set: false, value: null };
+  if (raw === null) return { set: true, value: null };
+  if (typeof raw !== 'string') return { set: false, value: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'null') return { set: true, value: null };
+  if (trimmed === 'helium' || trimmed === '氦') return { set: true, value: 'helium' };
+  if (trimmed === 'neon') return { set: true, value: 'neon' };
+  return { set: false, value: null };
+}
+
+export function normalizeDefaultNewChatThinkingLevel(raw) {
+  if (raw === undefined) return { set: false, value: null };
+  if (raw === null) return { set: true, value: null };
+  if (typeof raw !== 'string') return { set: false, value: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'null') return { set: true, value: null };
+  if (trimmed === 'low' || trimmed === '低') return { set: true, value: 'low' };
+  if (trimmed === 'medium' || trimmed === '中') return { set: true, value: 'medium' };
+  if (trimmed === 'high' || trimmed === '高') return { set: true, value: 'high' };
+  return { set: false, value: null };
+}
+
 export function loadBridgeConfig(options = {}) {
   const filePath = getBridgeConfigPath(options);
   if (!existsSync(filePath)) return {};
@@ -51,6 +77,14 @@ export function loadBridgeConfig(options = {}) {
     const config = {};
     const publicBaseUrl = normalizePublicBaseUrl(parsed.publicBaseUrl);
     if (publicBaseUrl) config.publicBaseUrl = publicBaseUrl;
+    if (Object.hasOwn(parsed, 'defaultNewChatModel')) {
+      const modelNorm = normalizeDefaultNewChatModel(parsed.defaultNewChatModel);
+      if (modelNorm.set) config.defaultNewChatModel = modelNorm.value;
+    }
+    if (Object.hasOwn(parsed, 'defaultNewChatThinkingLevel')) {
+      const levelNorm = normalizeDefaultNewChatThinkingLevel(parsed.defaultNewChatThinkingLevel);
+      if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
+    }
     return config;
   } catch {
     return {};
@@ -62,6 +96,14 @@ export function saveBridgeConfig(updates = {}, options = {}) {
   const publicBaseUrl = normalizePublicBaseUrl(updates?.publicBaseUrl);
   const config = {};
   if (publicBaseUrl) config.publicBaseUrl = publicBaseUrl;
+  if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'defaultNewChatModel')) {
+    const modelNorm = normalizeDefaultNewChatModel(updates.defaultNewChatModel);
+    if (modelNorm.set) config.defaultNewChatModel = modelNorm.value;
+  }
+  if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'defaultNewChatThinkingLevel')) {
+    const levelNorm = normalizeDefaultNewChatThinkingLevel(updates.defaultNewChatThinkingLevel);
+    if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
+  }
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   try {
@@ -83,6 +125,63 @@ export function resolvePublicBaseUrl(options = {}) {
   return normalizePublicBaseUrl(loadBridgeConfig(options).publicBaseUrl);
 }
 
+function resolveSettingWithSource(optionHas, optionValue, envKey, fileHas, fileValue, normalize, fallback) {
+  if (optionHas) {
+    const norm = normalize(optionValue);
+    if (norm.set) return { value: norm.value, source: 'option' };
+  }
+  if (Object.hasOwn(process.env, envKey) && process.env[envKey] !== undefined) {
+    const norm = normalize(process.env[envKey]);
+    if (norm.set) return { value: norm.value, source: 'env' };
+  }
+  if (fileHas) {
+    const norm = normalize(fileValue);
+    if (norm.set) return { value: norm.value, source: 'config' };
+  }
+  return { value: fallback, source: 'default' };
+}
+
+/**
+ * Precedence: explicit option > environment variable > persisted config file > built-in default.
+ * Setting null or empty string explicitly disables the default.
+ */
+export function resolveDefaultNewChatSettings(options = {}) {
+  const fileConfig = options.skipConfigFile ? {} : loadBridgeConfig(options);
+  const modelRes = resolveSettingWithSource(
+    Object.hasOwn(options, 'defaultNewChatModel'),
+    options.defaultNewChatModel,
+    'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL',
+    Object.hasOwn(fileConfig, 'defaultNewChatModel'),
+    fileConfig.defaultNewChatModel,
+    normalizeDefaultNewChatModel,
+    DEFAULT_NEW_CHAT_MODEL
+  );
+  const levelRes = resolveSettingWithSource(
+    Object.hasOwn(options, 'defaultNewChatThinkingLevel'),
+    options.defaultNewChatThinkingLevel,
+    'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL',
+    Object.hasOwn(fileConfig, 'defaultNewChatThinkingLevel'),
+    fileConfig.defaultNewChatThinkingLevel,
+    normalizeDefaultNewChatThinkingLevel,
+    DEFAULT_NEW_CHAT_THINKING_LEVEL
+  );
+  return {
+    model: modelRes.value,
+    thinkingLevel: levelRes.value,
+    modelSource: modelRes.source,
+    thinkingLevelSource: levelRes.source,
+    hasExplicitThinkingLevel: levelRes.source !== 'default'
+  };
+}
+
+export function resolveDefaultNewChatModel(options = {}) {
+  return resolveDefaultNewChatSettings(options).model;
+}
+
+export function resolveDefaultNewChatThinkingLevel(options = {}) {
+  return resolveDefaultNewChatSettings(options).thinkingLevel;
+}
+
 /**
  * When a caller explicitly starts the daemon with GEMINI_BRIDGE_PUBLIC_BASE_URL,
  * persist that non-sensitive value so later MCP auto-starts without the
@@ -94,7 +193,7 @@ export function persistPublicBaseUrlFromEnv(options = {}) {
   try {
     const existing = loadBridgeConfig(options);
     if (existing.publicBaseUrl === envUrl) return existing;
-    return saveBridgeConfig({ publicBaseUrl: envUrl }, options);
+    return saveBridgeConfig({ ...existing, publicBaseUrl: envUrl }, options);
   } catch {
     return null;
   }

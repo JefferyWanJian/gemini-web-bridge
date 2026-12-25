@@ -87,3 +87,43 @@ it('clears cached default state when muse-default.json is deleted and preserves 
     rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+it('parses compound model and thinking_level aliases, allows new_chat switching, and keeps cold-start default blocked', () => {
+  expect(parseRoute({ model: 'helium' })).toMatchObject({ switchModel: 'helium' });
+  expect(parseRoute({ model: '氦' })).toMatchObject({ switchModel: 'helium' });
+  expect(parseRoute({ model: 'helium high' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'high' });
+  expect(parseRoute({ model: 'helium-high' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'high' });
+  expect(parseRoute({ model: 'helium_medium' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'medium' });
+  expect(parseRoute({ model: '氦高' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'high' });
+  expect(parseRoute({ model: '氦 高' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'high' });
+  expect(parseRoute({ model: 'Gemini 氦 低' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'low' });
+  expect(parseRoute({ model: 'neon high' })).toMatchObject({ switchModel: 'neon', thinkingLevel: 'high' });
+  expect(parseRoute({ model: 'neon', thinking_level: '中' })).toMatchObject({ switchModel: 'neon', thinkingLevel: 'medium' });
+  expect(parseRoute({ model: '氦高', thinking_level: 'high' })).toMatchObject({ switchModel: 'helium', thinkingLevel: 'high' });
+  expect(parseRoute({ thinking_level: '低' })).toMatchObject({ thinkingLevel: 'low' });
+
+  for (const bad of [
+    { model: 'helium-turbo' },
+    { model: '氦pro' },
+    { model: 'neon2' },
+    { model: 'thinking_level:high' },
+    { model: 'helium high', thinking_level: 'low' },
+    { thinking_level: 'ultra' },
+    { thinking_level: 123 }
+  ]) {
+    expect(() => parseRoute(bad)).toThrow('MODEL_SWITCH_UNSUPPORTED');
+  }
+
+  const configDir = mkdtempSync(join(tmpdir(), 'fresh-switch-'));
+  try {
+    const store = conversationStore({ configDir });
+    // Explicit new_chat with model/thinking_level is now allowed.
+    const freshBinding = store.resolve(parseRoute({ new_chat: true, model: '氦高' }), 'fresh-1');
+    expect(freshBinding).toEqual({ id: null, accountIndex: 0 });
+    // Cold-start default (no muse-default.json, not fresh) remains blocked.
+    expect(() => store.resolve(parseRoute({ model: 'helium' }), 'cold-1')).toThrow('MODEL_REQUIRES_CONVERSATION');
+    expect(() => store.resolve(parseRoute({ thinking_level: 'high' }), 'cold-2')).toThrow('MODEL_REQUIRES_CONVERSATION');
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
+  }
+});

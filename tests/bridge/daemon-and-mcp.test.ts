@@ -109,7 +109,7 @@ function createInMemoryHttpCall(daemon: { handleHttpRequest: (req: unknown, res:
 }
 
 function createMockExtensionSocket(
-  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; targetId: string | null; switchModel?: string; newChat: boolean }) => void
+  onAsk: (sendToDaemon: (obj: unknown) => void, msg: { requestId: string; prompt: string; targetId: string | null; switchModel?: string; thinkingLevel?: string; newChat: boolean }) => void
 ) {
   const emitter = new MiniEmitter();
   const ws = Object.assign(emitter, {
@@ -121,11 +121,11 @@ function createMockExtensionSocket(
       emitter.emit('close', 1000, 'closed');
     },
     sendJson(obj: unknown) {
-      const msg = obj as { type?: string; requestId?: string; prompt?: string; targetId?: string | null; switchModel?: string; newChat?: boolean };
+      const msg = obj as { type?: string; requestId?: string; prompt?: string; targetId?: string | null; switchModel?: string; thinkingLevel?: string; newChat?: boolean };
       if (msg.type === 'ASK_GEMINI' && msg.requestId && typeof msg.prompt === 'string') {
         onAsk(
           (replyObj) => emitter.emit('message', JSON.stringify(replyObj)),
-          { requestId: msg.requestId, prompt: msg.prompt, targetId: msg.targetId ?? null, switchModel: msg.switchModel, newChat: Boolean(msg.newChat) }
+          { requestId: msg.requestId, prompt: msg.prompt, targetId: msg.targetId ?? null, switchModel: msg.switchModel, thinkingLevel: msg.thinkingLevel, newChat: Boolean(msg.newChat) }
         );
       }
       return true;
@@ -845,4 +845,143 @@ it('emits sanitized attachment_warning log on ok:true with attachmentError or re
   ]) {
     expect(combined).not.toContain(secret);
   }
+});
+
+it('gates new_chat default helium+high and thinkingLevel on fixedNewChatModelSwitch without altering fixed or bound default routes', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const configDir = mkdtempSync(join(tmpdir(), 'gwb-newchat-'));
+  try {
+    const token = crypto.randomUUID();
+    const fixedId = '0123456789abcdef';
+    const defaultId = 'fedcba9876543210';
+    writeFileSync(join(configDir, 'muse-default.json'), JSON.stringify({ id: defaultId, accountIndex: 0 }));
+
+    const logs: string[] = [];
+    const seen: Array<[string | null, string | undefined, string | undefined, boolean]> = [];
+    const daemon = daemonMod.createBridgeDaemon({
+      configDir,
+      token,
+      minIntervalMs: 0,
+      logger: (line: string) => logs.push(line)
+    });
+    activeDaemons.push(daemon);
+
+    const makeWs = (hello: Record<string, unknown>) => {
+      const ws = createMockExtensionSocket((send, { requestId, targetId, switchModel, thinkingLevel, newChat }) => {
+        seen.push([targetId, switchModel, thinkingLevel, newChat]);
+        send({ type: 'TASK_DONE', requestId, conversationId: targetId ?? '1111111111111111', finalText: 'ok' });
+      });
+      daemon.attachExtensionSocket(ws);
+      ws.emit('message', JSON.stringify({ type: 'HELLO', fixedConversations: true, ...hello }));
+    };
+
+    const invoke = createInMemoryHttpCall(daemon);
+    const ask = (body: Record<string, unknown>) =>
+      invoke('/bridge/ask', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ prompt: 'test', ...body })
+      });
+
+    // 1. Older extension lacking fixedNewChatModelSwitch:
+    // - auto-default on new_chat is skipped cleanly with a warning log
+    // - explicit new_chat model/thinking_level fails 422
+    // - bound conversation switchModel still works when fixedModelSwitch: true
+    // - bound conversation thinking_level fails 422
+    makeWs({ fixedModelSwitch: true });
+    expect((await ask({ new_chat: true })).status).toBe(200);
+    expect(logs.some((l) => l.includes('fixedNewChatModelSwitch'))).toBe(true);
+    expect((await ask({ new_chat: true, model: 'helium' })).status).toBe(422);
+    expect((await ask({ new_chat: true, thinking_level: 'high' })).status).toBe(422);
+    expect((await ask({ conversation: fixedId, model: 'neon' })).status).toBe(200);
+    expect((await ask({ conversation: fixedId, thinking_level: 'low' })).status).toBe(422);
+    expect(seen).toEqual([
+      [null, undefined, undefined, true],
+      [fixedId, 'neon', undefined, false]
+    ]);
+
+    // 2. Upgraded extension declaring fixedNewChatModelSwitch: true
+    seen.length = 0;
+    makeWs({ fixedModelSwitch: true, fixedNewChatModelSwitch: true });
+    // Default unset config -> helium + high on new_chat only
+    expect((await ask({ new_chat: true })).status).toBe(200);
+    // Explicit model overrides without sneaking in default thinkingLevel
+    expect((await ask({ new_chat: true, model: 'neon' })).status).toBe(200);
+    // Explicit compound model & explicit model + thinking_level
+    expect((await ask({ new_chat: true, model: '氦高' })).status).toBe(200);
+    expect((await ask({ new_chat: true, model: 'neon', thinking_level: 'low' })).status).toBe(200);
+    // Explicit generic model="gemini-web" skips auto-default
+    expect((await ask({ new_chat: true, model: 'gemini-web' })).status).toBe(200);
+    // Fixed conversation and existing muse-default.json stay untouched
+    expect((await ask({ conversation: fixedId })).status).toBe(200);
+    expect((await ask({})).status).toBe(200);
+    expect(seen).toEqual([
+      [null, 'helium', 'high', true],
+      [null, 'neon', undefined, true],
+      [null, 'helium', 'high', true],
+      [null, 'neon', 'low', true],
+      [null, undefined, undefined, true],
+      [fixedId, undefined, undefined, false],
+      [defaultId, undefined, undefined, false]
+    ]);
+
+    // 3. Config null disables auto-default; thinkingLevel null defaults model only
+    seen.length = 0;
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ defaultNewChatModel: null }));
+    expect((await ask({ new_chat: true })).status).toBe(200);
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ defaultNewChatModel: 'helium', defaultNewChatThinkingLevel: null }));
+    expect((await ask({ new_chat: true })).status).toBe(200);
+    expect(seen).toEqual([
+      [null, undefined, undefined, true],
+      [null, 'helium', undefined, true]
+    ]);
+  } finally {
+    rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+it('exposes and forwards thinking_level in MCP ask_gemini_web and gemini_submit_job', async () => {
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fetchImpl = async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/health')) {
+      return new Response(JSON.stringify({ ok: true, extensionConnected: true }), { status: 200 });
+    }
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    seen.push({ url, body });
+    if (url.endsWith('/bridge/ask')) {
+      return new Response(JSON.stringify({ ok: true, text: 'done', conversationId: '0123456789abcdef' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ jobId: 'job_1', status: 'queued' }), { status: 202 });
+  };
+  const rpc = mcpMod.createMcpHandler(
+    { host: '127.0.0.1', port: 18765, token: 'tok', authFilePath: '/tmp/auth.json' },
+    { autoStart: false, fetchImpl }
+  );
+  const toolsRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const tools = toolsRes.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, { description?: string }> } }>;
+  const askTool = tools.find((t) => t.name === 'ask_gemini_web')!;
+  const submitTool = tools.find((t) => t.name === 'gemini_submit_job')!;
+  expect(askTool.inputSchema.properties.thinking_level).toBeDefined();
+  expect(submitTool.inputSchema.properties.thinking_level).toBeDefined();
+  expect(askTool.inputSchema.properties.model?.description).toContain('new_chat');
+  expect(submitTool.inputSchema.properties.model?.description).toContain('new_chat');
+
+  await rpc({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'ask_gemini_web', arguments: { prompt: 'p1', new_chat: true, model: 'helium', thinking_level: 'high' } }
+  });
+  await rpc({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'gemini_submit_job', arguments: { prompt: 'p2', new_chat: true, model: 'neon', thinking_level: 'medium' } }
+  });
+  expect(seen).toEqual([
+    { url: 'http://127.0.0.1:18765/bridge/ask', body: expect.objectContaining({ model: 'helium', thinking_level: 'high', new_chat: true }) },
+    { url: 'http://127.0.0.1:18765/v1/jobs', body: expect.objectContaining({ model: 'neon', thinking_level: 'medium', new_chat: true }) }
+  ]);
 });

@@ -1102,6 +1102,484 @@ describe('model selection in a verified conversation', () => {
     await check;
     expect(sendClick).not.toHaveBeenCalled();
   });
+
+  function buildLiveModeFixture(
+    doc: Document,
+    initialMode: string,
+    initialLevel: string,
+    opts?: {
+      withAriaControls?: boolean;
+      withSpans?: boolean;
+      withModeMenuDataTestId?: boolean;
+      autoCloseOnModeClick?: boolean;
+      autoCloseOnLevelClick?: boolean;
+      skipSubmenu?: boolean;
+      ignoreEscape?: boolean;
+      driftLevelBeforeSend?: boolean;
+    }
+  ) {
+    const button = doc.querySelector('bard-mode-switcher button') as HTMLElement;
+    button.setAttribute('data-test-id', 'bard-mode-menu-button');
+    button.setAttribute('aria-haspopup', 'true');
+    button.setAttribute('aria-expanded', 'false');
+    button.removeAttribute('aria-controls');
+    button.removeAttribute('aria-owns');
+
+    let currentMode = initialMode;
+    let currentLevel = initialLevel;
+    const renderButton = () => {
+      while (button.firstChild) button.removeChild(button.firstChild);
+      if (opts?.withSpans !== false) {
+        const container = doc.createElement('div');
+        container.setAttribute('data-test-id', 'logo-pill-label-container');
+        const p = doc.createElement('span');
+        p.className = 'gds-body-m picker-primary-text';
+        p.textContent = currentMode;
+        const s = doc.createElement('span');
+        s.className = 'gds-body-m picker-secondary-text';
+        s.textContent = currentLevel;
+        const icon = doc.createElement('gem-icon');
+        icon.setAttribute('fonticonname', 'keyboard_arrow_down');
+        container.append(p, s, icon);
+        button.append(container);
+      } else {
+        button.textContent = `${currentMode}${currentLevel}`;
+      }
+      button.setAttribute(
+        'aria-label',
+        `打开模式选择器，当前模式为“${currentMode} ${currentLevel}”`
+      );
+    };
+    renderButton();
+
+    const makeRadioItem = (labelText: string, sublabelText: string, selected = false, disabled = false) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      if (disabled) item.setAttribute('aria-disabled', 'true');
+      const content = doc.createElement('gem-menu-item-content');
+      content.className = selected ? 'selected checkmark-only' : '';
+      const labelContainer = doc.createElement('div');
+      labelContainer.className = 'label-container';
+      const label = doc.createElement('span');
+      label.className = 'label';
+      label.textContent = labelText;
+      const sublabel = doc.createElement('div');
+      sublabel.className = 'sublabel';
+      sublabel.textContent = sublabelText;
+      labelContainer.append(label, sublabel);
+      content.append(labelContainer);
+      item.append(content);
+      return item;
+    };
+
+    const mainMenu = doc.createElement('gem-menu');
+    mainMenu.setAttribute('role', 'menu');
+    if (opts?.withModeMenuDataTestId !== false) {
+      mainMenu.setAttribute('data-test-id', 'gem-mode-menu');
+    }
+    mainMenu.id = 'ng-menu-main';
+
+    const autoItem = makeRadioItem('自动', '根据需求调整回答', currentMode === '自动');
+    const heliumItem = makeRadioItem('日常帮助', '氦', currentMode === '氦');
+    const neonItem = makeRadioItem('更深入的分析', 'Neon', currentMode === 'Neon');
+    const carbonItem = makeRadioItem('代码和复杂工作', 'Carbon', false, true);
+    const divider = doc.createElement('mat-divider');
+    divider.setAttribute('role', 'separator');
+    const thinkingTrigger = doc.createElement('gem-menu-item');
+    thinkingTrigger.setAttribute('value', 'thinking_level');
+    thinkingTrigger.setAttribute('role', 'menuitem');
+    thinkingTrigger.setAttribute('aria-haspopup', 'true');
+    thinkingTrigger.setAttribute('aria-expanded', 'false');
+    thinkingTrigger.textContent = '思考等级';
+
+    const submenu = doc.createElement('gem-menu');
+    submenu.setAttribute('role', 'menu');
+    submenu.id = 'ng-menu-thinking';
+    const lowItem = makeRadioItem('低', '快速、高效', currentLevel === '低');
+    const medItem = makeRadioItem('中', '深度适中', currentLevel === '中');
+    const highItem = makeRadioItem('高', '超级详尽', currentLevel === '高');
+    submenu.append(lowItem, medItem, highItem);
+
+    mainMenu.append(autoItem, heliumItem, neonItem, carbonItem, divider, thinkingTrigger);
+
+    const closeAllMenus = () => {
+      submenu.remove();
+      mainMenu.remove();
+      button.setAttribute('aria-expanded', 'false');
+      thinkingTrigger.setAttribute('aria-expanded', 'false');
+    };
+
+    const modeClicks = vi.fn();
+    const triggerClicks = vi.fn();
+    const levelClicks = vi.fn();
+    const buttonClicks = vi.fn();
+    const escapeEvents = vi.fn();
+
+    doc.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Escape') {
+        escapeEvents();
+        if (!opts?.ignoreEscape) closeAllMenus();
+      }
+    });
+    mainMenu.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Escape') {
+        escapeEvents();
+        if (!opts?.ignoreEscape) closeAllMenus();
+      }
+    });
+
+    heliumItem.addEventListener('click', () => {
+      modeClicks('氦');
+      currentMode = '氦';
+      renderButton();
+      if (opts?.autoCloseOnModeClick !== false) closeAllMenus();
+    });
+    neonItem.addEventListener('click', () => {
+      modeClicks('Neon');
+      currentMode = 'Neon';
+      renderButton();
+      if (opts?.autoCloseOnModeClick !== false) closeAllMenus();
+    });
+    thinkingTrigger.addEventListener('click', () => {
+      triggerClicks();
+      if (opts?.skipSubmenu) return;
+      thinkingTrigger.setAttribute('aria-expanded', 'true');
+      thinkingTrigger.setAttribute('aria-controls', submenu.id);
+      mainMenu.append(submenu);
+    });
+    for (const [el, lvl] of [[lowItem, '低'], [medItem, '中'], [highItem, '高']] as const) {
+      el.addEventListener('click', () => {
+        levelClicks(lvl);
+        currentLevel = lvl;
+        renderButton();
+        if (opts?.autoCloseOnLevelClick !== false) closeAllMenus();
+      });
+    }
+    button.addEventListener('click', () => {
+      buttonClicks();
+      button.setAttribute('aria-expanded', 'true');
+      if (opts?.withAriaControls !== false) {
+        button.setAttribute('aria-controls', mainMenu.id);
+      }
+      doc.body.append(mainMenu);
+    });
+
+    return {
+      button,
+      mainMenu,
+      submenu,
+      modeClicks,
+      triggerClicks,
+      levelClicks,
+      buttonClicks,
+      escapeEvents,
+      setState: (m: string, l: string) => {
+        currentMode = m;
+        currentLevel = l;
+        renderButton();
+      }
+    };
+  }
+
+  it('parses live 氦 高 button spans and combined text with 0 clicks when already matched', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildLiveModeFixture(doc, '氦', '高');
+    const adapter = new GeminiAdapter(doc, () => 'https://gemini.google.com/app');
+    expect(adapter.detectModelLabel()).toBe('氦 高');
+
+    const sendClick = vi.fn(() => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'ok';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const url = 'https://gemini.google.com/app';
+    let currentUrl = url;
+    const result = new GeminiAdapter(doc, () => currentUrl).sendAndStream('hi', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    // Advance into post-submit URL binding
+    const origClick = sendClick.getMockImplementation()!;
+    sendClick.mockImplementation(() => {
+      const uq = doc.createElement('user-query');
+      const qt = doc.createElement('div');
+      qt.className = 'query-text';
+      qt.textContent = 'hi';
+      uq.append(qt);
+      doc.querySelector('infinite-scroller')!.append(uq);
+      currentUrl = `https://gemini.google.com/app/${id}`;
+      origClick();
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toBe('ok');
+    expect(fx.buttonClicks).not.toHaveBeenCalled();
+    expect(fx.modeClicks).not.toHaveBeenCalled();
+    expect(fx.triggerClicks).not.toHaveBeenCalled();
+    expect(fx.levelClicks).not.toHaveBeenCalled();
+
+    // Combined text fallback ("氦高") without spans also matches helium + high with 0 clicks
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx2 = buildLiveModeFixture(doc2, '氦', '高', { withSpans: false });
+    const adapter2 = new GeminiAdapter(doc2, () => 'https://gemini.google.com/app');
+    expect(adapter2.detectModelLabel()).toBe('氦高');
+    let currentUrl2 = 'https://gemini.google.com/app';
+    doc2.querySelector('.send-button')!.addEventListener('click', () => {
+      const uq = doc2.createElement('user-query');
+      uq.textContent = 'hello';
+      const response = doc2.createElement('model-response');
+      const content = doc2.createElement('message-content');
+      content.textContent = 'ok2';
+      response.append(content, doc2.createElement('message-actions'));
+      doc2.querySelector('infinite-scroller')!.append(uq, response);
+      currentUrl2 = `https://gemini.google.com/app/${id}`;
+    });
+    const res2 = new GeminiAdapter(doc2, () => currentUrl2).sendAndStream('hello', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await res2).toBe('ok2');
+    expect(fx2.buttonClicks).not.toHaveBeenCalled();
+  });
+
+  it('performs 1-step thinking_level switch (氦 中 -> helium+high) and 2-step switch (Neon 低 -> helium+high) on new_chat', async () => {
+    // 1-step: primary already helium, only thinking_level changes
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc1.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx1 = buildLiveModeFixture(doc1, '氦', '中', { withAriaControls: false });
+    let url1 = 'https://gemini.google.com/app';
+    doc1.querySelector('.send-button')!.addEventListener('click', () => {
+      const uq = doc1.createElement('user-query');
+      uq.textContent = 'one-step';
+      const response = doc1.createElement('model-response');
+      const content = doc1.createElement('message-content');
+      content.textContent = 'one-step-done';
+      response.append(content, doc1.createElement('message-actions'));
+      doc1.querySelector('infinite-scroller')!.append(uq, response);
+      url1 = `https://gemini.google.com/app/${id}`;
+    });
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('one-step', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res1).toBe('one-step-done');
+    expect(fx1.modeClicks).not.toHaveBeenCalled();
+    expect(fx1.triggerClicks).toHaveBeenCalledTimes(1);
+    expect(fx1.levelClicks).toHaveBeenCalledWith('高');
+
+    // 2-step: Neon 低 -> helium + high (mode menu closes after mode click, re-opens for thinking level)
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx2 = buildLiveModeFixture(doc2, 'Neon', '低', { autoCloseOnModeClick: true });
+    let url2 = 'https://gemini.google.com/app';
+    doc2.querySelector('.send-button')!.addEventListener('click', () => {
+      const uq = doc2.createElement('user-query');
+      uq.textContent = 'two-step';
+      const response = doc2.createElement('model-response');
+      const content = doc2.createElement('message-content');
+      content.textContent = 'two-step-done';
+      response.append(content, doc2.createElement('message-actions'));
+      doc2.querySelector('infinite-scroller')!.append(uq, response);
+      url2 = `https://gemini.google.com/app/${id}`;
+    });
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('two-step', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await res2).toBe('two-step-done');
+    expect(fx2.modeClicks).toHaveBeenCalledWith('氦');
+    expect(fx2.triggerClicks).toHaveBeenCalledTimes(1);
+    expect(fx2.levelClicks).toHaveBeenCalledWith('高');
+  });
+
+  it('does not treat nested thinking_level submenu as ambiguous and cleans up with Escape on failure or unclosed menu', async () => {
+    // Unlinked main menu with detached overlay thinking_level submenu visible simultaneously
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx = buildLiveModeFixture(doc, 'Neon', '低', {
+      withAriaControls: false,
+      withModeMenuDataTestId: false,
+      skipSubmenu: true
+    });
+    const detachedSub = doc.createElement('gem-menu');
+    detachedSub.setAttribute('role', 'menu');
+    detachedSub.id = 'detached-thinking-sub';
+    for (const lbl of ['低', '中', '高']) {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const span = doc.createElement('span');
+      span.className = 'label';
+      span.textContent = lbl;
+      item.append(span);
+      detachedSub.append(item);
+    }
+    doc.body.append(detachedSub);
+    doc.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Escape') detachedSub.remove();
+    });
+
+    const sendClick = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+    const result = new GeminiAdapter(doc, () => `https://gemini.google.com/app/${id}`).sendAndStream('nested test', {
+      route: { id, accountIndex: 0, switchModel: 'helium' },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    // Should succeed switching to helium (detached thinking submenu is excluded)
+    const orig = sendClick.getMockImplementation();
+    void orig;
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = 'nested-ok';
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(response);
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await result).toBe('nested-ok');
+    expect(fx.modeClicks).toHaveBeenCalledWith('氦');
+    detachedSub.remove();
+
+    // Timeout opening thinking_level submenu triggers Escape cleanup
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx2 = buildLiveModeFixture(doc2, '氦', '低', { skipSubmenu: true });
+    const sendClick2 = vi.fn();
+    doc2.querySelector('.send-button')!.addEventListener('click', sendClick2);
+    const res2 = new GeminiAdapter(doc2, () => `https://gemini.google.com/app/${id}`).sendAndStream('esc test', {
+      route: { id, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check2 = expect(res2).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({ reason: 'thinking_level_menu_timeout' })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check2;
+    expect(fx2.escapeEvents).toHaveBeenCalled();
+    expect(fx2.button.getAttribute('aria-expanded')).toBe('false');
+    expect(sendClick2).not.toHaveBeenCalled();
+
+    // Menu refuses to close after switching -> MODEL_SWITCH_FAILED / menu_close_timeout
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx3 = buildLiveModeFixture(doc3, '氦', '低', {
+      autoCloseOnLevelClick: false,
+      ignoreEscape: true
+    });
+    const sendClick3 = vi.fn();
+    doc3.querySelector('.send-button')!.addEventListener('click', sendClick3);
+    const res3 = new GeminiAdapter(doc3, () => `https://gemini.google.com/app/${id}`).sendAndStream('stuck menu', {
+      route: { id, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: false,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check3 = expect(res3).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_FAILED',
+      diagnostics: expect.objectContaining({ reason: 'menu_close_timeout' })
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await check3;
+    expect(fx3.escapeEvents).toHaveBeenCalled();
+    expect(sendClick3).not.toHaveBeenCalled();
+  });
+
+  it('re-checks both mode and thinkingLevel pre-submit and rejects drift without sending', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildLiveModeFixture(doc, '氦', '低');
+    const sendClick = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+
+    const res = new GeminiAdapter(doc, () => 'https://gemini.google.com/app').sendAndStream('drift test', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [200, 200],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    // Let two-step switch complete, then drift thinking level before submit click
+    await vi.advanceTimersByTimeAsync(350);
+    fx.setState('氦', '低');
+    const check = expect(res).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_FAILED',
+      diagnostics: expect.objectContaining({ reason: 'model_changed_before_submit' })
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await check;
+    expect(sendClick).not.toHaveBeenCalled();
+  });
+
+  it('verifies empty history on new_chat and non-empty history on fixed route during selectModel', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildLiveModeFixture(doc, 'Neon', '低');
+    // Inject a stray user-query after menu opens on new_chat
+    fx.button.addEventListener('click', () => {
+      const uq = doc.createElement('user-query');
+      uq.textContent = 'stray';
+      doc.querySelector('infinite-scroller')!.append(uq);
+    });
+    const sendClick = vi.fn();
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+    const res = new GeminiAdapter(doc, () => 'https://gemini.google.com/app').sendAndStream('new chat guard', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check = expect(res).rejects.toMatchObject({
+      code: 'CONVERSATION_NAVIGATION_FAILED',
+      diagnostics: expect.objectContaining({ reason: 'unexpected_user_query' })
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await check;
+    expect(sendClick).not.toHaveBeenCalled();
+  });
 });
 
 describe('inject synchronization, Quill normalization, cleanup & safe diagnostics', () => {

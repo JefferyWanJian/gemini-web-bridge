@@ -36,7 +36,15 @@ const TOOLS = [
         // result, never as inline base64.
         conversation: { type: 'string', description: 'Gemini ID or official chat URL' },
         task_name: { type: 'string', description: 'Configured conversation name' },
-        model: { type: 'string', description: 'Helium or Neon requires an existing conversation and matching web menu option' },
+        model: {
+          type: 'string',
+          description:
+            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high when configured and supported by the extension.'
+        },
+        thinking_level: {
+          type: 'string',
+          description: 'Optional thinking level: low/低, medium/中, or high/高.'
+        },
         new_chat: {
           type: 'boolean',
           description: 'Explicit true isolates an untargeted request. Omit for Muse 通用.'
@@ -77,7 +85,15 @@ const TOOLS = [
         task_name: { type: 'string', description: 'Configured conversation name.' },
         task: { type: 'string', description: 'Alias for task_name.' },
         channel: { type: 'string', description: 'Optional caller channel label for tracking.' },
-        model: { type: 'string', description: 'Optional model label (Helium/Neon require an existing conversation).' },
+        model: {
+          type: 'string',
+          description:
+            'Optional model selector (helium/氦, neon, or compound strings like "helium high", "氦高", "neon high"). Works on bound conversations and explicit new_chat: true; omitted model on new_chat: true defaults to helium + high when configured and supported by the extension.'
+        },
+        thinking_level: {
+          type: 'string',
+          description: 'Optional thinking level: low/低, medium/中, or high/高.'
+        },
         new_chat: { type: 'boolean', description: 'Explicit true isolates an untargeted request.' },
         account: { type: 'number', description: 'Optional Gemini account index.' },
         timeout_ms: { type: 'number', description: 'Maximum wait time in milliseconds.' },
@@ -290,6 +306,7 @@ export function createMcpHandler(config, options = {}) {
             conversation: args.conversation,
             task_name: args.task_name,
             model: args.model,
+            ...(args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {}),
             timeout_ms: args.timeout_ms,
             allow_secrets: Boolean(args.allow_secrets)
           })
@@ -377,6 +394,7 @@ export function createMcpHandler(config, options = {}) {
         ...(args.task !== undefined ? { task: args.task } : {}),
         ...(args.channel !== undefined ? { channel: args.channel } : {}),
         ...(args.model !== undefined ? { model: args.model } : {}),
+        ...(args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {}),
         ...(args.new_chat !== undefined ? { new_chat: args.new_chat } : {}),
         ...(args.account !== undefined ? { account: args.account } : {}),
         ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
