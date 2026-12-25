@@ -2,6 +2,7 @@ import type { AttachmentDescriptor, UploadTransferPayload } from '../shared/atta
 import {
   BridgeCommand,
   BridgeErrorCode,
+  DeliveryPhase,
   LIMITS,
   LOCAL_BRIDGE_ALARM_NAME,
   LOCAL_BRIDGE_SOURCE_TAB_ID,
@@ -47,6 +48,8 @@ const localBridge = new LocalBridgeClient({
         accountIndex: req.accountIndex ?? 0,
         preferPopup: req.preferPopup
       },
+      ...(req.autoClearOrphanDraft === true ? { autoClearOrphanDraft: true } : {}),
+      ...(req.autoClearBlockedReason ? { autoClearBlockedReason: req.autoClearBlockedReason } : {}),
       newChat: req.newChat,
       timeoutMs: req.timeoutMs
     });
@@ -166,6 +169,7 @@ async function dispatchToGemini(
   opts: { accountIndex?: number | null; preferPopup?: boolean } = {}
 ): Promise<void> {
   let boundTabId: number | null = null;
+  let routedIpcDispatched = false;
   try {
     if (task.trigger === 'local_bridge' && !task.route) throw new Error('Legacy local task stopped');
     await chrome.alarms.create(WATCHDOG_ALARM_NAME, {
@@ -211,6 +215,8 @@ async function dispatchToGemini(
       payload: {
         taskId: task.taskId,
         route: task.route,
+        ...(task.autoClearOrphanDraft === true ? { autoClearOrphanDraft: true } : {}),
+        ...(task.autoClearBlockedReason ? { autoClearBlockedReason: task.autoClearBlockedReason } : {}),
         prompt: task.prompt,
         newChat: task.newChat,
         timeoutMs: task.timeoutMs,
@@ -227,6 +233,7 @@ async function dispatchToGemini(
         pendingTaskUploads.delete(task.taskId);
         return;
       }
+      routedIpcDispatched = true;
       if (store.getSnapshot().activeTask?.taskId !== task.taskId) {
         pendingTaskUploads.delete(task.taskId);
         return;
@@ -268,8 +275,9 @@ async function dispatchToGemini(
       err.diagnostics && typeof err.diagnostics === 'object'
         ? (err.diagnostics as Record<string, unknown>)
         : undefined;
+    const failurePhase: DeliveryPhase = routedIpcDispatched ? 'indeterminate' : 'pre_submit';
     const res = await store.failTask(task.taskId, failureCode, errMsg);
-    localBridge.notifyError(task.taskId, failureCode, errMsg, diagnostics);
+    localBridge.notifyError(task.taskId, failureCode, errMsg, diagnostics, failurePhase);
     if (res.nextToRun) {
       await dispatchToGemini(res.nextToRun);
     }
@@ -311,10 +319,11 @@ function notifyLocalBridgeIfTaskFailed(prevActive: SessionTask | null, nextLastC
 async function failTaskAndContinue(
   taskId: string,
   code: BridgeErrorCode,
-  message: string
+  message: string,
+  phase?: DeliveryPhase
 ): Promise<void> {
   const res = await store.failTask(taskId, code, message);
-  localBridge.notifyError(taskId, code, message);
+  localBridge.notifyError(taskId, code, message, undefined, phase);
   if (res.nextToRun) {
     await dispatchToGemini(res.nextToRun);
   }
@@ -343,7 +352,7 @@ const bootPromise = store
           ? '扩展重载后原任务的内容脚本状态已丢失，已停止该任务以避免重复生成，请重新发起'
           : `扩展重载或页面失联后内容脚本未就绪（${readiness.reason ?? 'unresponsive'}），已停止该任务以避免重复生成`;
         const fail = await store.failTask(active.taskId, 'PAGE_UNRESPONSIVE', reason);
-        localBridge.notifyError(active.taskId, 'PAGE_UNRESPONSIVE', reason);
+        localBridge.notifyError(active.taskId, 'PAGE_UNRESPONSIVE', reason, undefined, 'indeterminate');
         if (fail.nextToRun) nextToRun = fail.nextToRun;
       }
     } else if (active && active.geminiTabId === null && !active.dispatchedAt) {
@@ -416,7 +425,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
         const reason = readiness.ready
           ? '扩展重载或页面刷新导致原任务内容脚本状态丢失，已停止该任务以避免重复生成'
           : `Gemini 页面未响应（${readiness.reason ?? 'unresponsive'}），已停止当前任务`;
-        await failTaskAndContinue(prevActive.taskId, 'PAGE_UNRESPONSIVE', reason);
+        await failTaskAndContinue(
+          prevActive.taskId,
+          'PAGE_UNRESPONSIVE',
+          reason,
+          prevActive.dispatchedAt ? 'indeterminate' : 'pre_submit'
+        );
         return;
       }
       const res = await store.handleTabClosedOrNavigated(tabId, 'TAB_NAVIGATED');
@@ -567,6 +581,15 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
         return { ok: true };
       }
 
+      case 'GEMINI_DRAFT_AUDIT': {
+        const active = store.getSnapshot().activeTask;
+        if (!active || sender.tab?.id !== active.geminiTabId || active.taskId !== message.payload.taskId) {
+          return { ok: false, error: 'Untrusted Gemini sender tab' };
+        }
+        localBridge.notifyDraftAudit(message.payload.taskId, message.payload.audit);
+        return { ok: true };
+      }
+
       case 'GEMINI_ERROR': {
         const active = store.getSnapshot().activeTask;
         if (!active || sender.tab?.id !== active.geminiTabId) {
@@ -581,7 +604,8 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, sender, sendRespon
           message.payload.taskId,
           message.payload.code,
           message.payload.message,
-          message.payload.diagnostics
+          message.payload.diagnostics,
+          message.payload.phase
         );
         if (res.nextToRun) {
           void dispatchToGemini(res.nextToRun);

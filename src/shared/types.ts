@@ -53,6 +53,20 @@ export interface CompletionGateDiagnostics {
   mediaMatchSource: MediaMatchSource;
 }
 
+export type DeliveryPhase =
+  | 'pre_submit'
+  | 'submit_intent'
+  | 'post_submit'
+  | 'indeterminate';
+
+export interface DraftAuditEvent {
+  event: 'draft_auto_cleared';
+  scope: string;
+  draftLength: number;
+  hashPrefix: string;
+  lineCount: number;
+}
+
 export type BridgeErrorCode =
   | 'MODEL_SWITCH_UNSUPPORTED'
   | 'MODEL_SWITCH_FAILED'
@@ -124,6 +138,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
 
 export interface SessionTask {
   route?: import('./conversation').GeminiRoute;
+  autoClearOrphanDraft?: boolean;
+  autoClearBlockedReason?: string;
   taskId: string;
   sourceTabId: number;
   conversationId: string;
@@ -236,7 +252,15 @@ export type BridgeCommand =
         taskId: string;
         code: BridgeErrorCode;
         message: string;
+        phase?: DeliveryPhase;
         diagnostics?: Record<string, unknown>;
+      };
+    }
+  | {
+      type: 'GEMINI_DRAFT_AUDIT';
+      payload: {
+        taskId: string;
+        audit: DraftAuditEvent;
       };
     }
   | {
@@ -248,6 +272,8 @@ export type BridgeCommand =
       payload: {
         taskId: string;
         route?: import('./conversation').GeminiRoute;
+        autoClearOrphanDraft?: boolean;
+        autoClearBlockedReason?: string;
         prompt: string;
         newChat: boolean;
         timeoutMs?: number;

@@ -4,13 +4,15 @@ import { dirname, join } from 'node:path';
 
 /**
  * Non-sensitive bridge configuration (separate from Token credentials in
- * auth.json). Allowlisted keys:
+ * Allowlisted keys:
  *   - `publicBaseUrl`: reachable base URL for attachment downloads
  *   - `defaultNewChatModel`: "helium" | "neon" | null (null disables default)
  *   - `defaultNewChatThinkingLevel`: "low" | "medium" | "high" | null (null disables default)
+ *   - `autoClearOrphanDraftOnDedicatedProfile`: boolean (default false)
  */
 export const DEFAULT_NEW_CHAT_MODEL = 'helium';
 export const DEFAULT_NEW_CHAT_THINKING_LEVEL = 'high';
+export const DEFAULT_AUTO_CLEAR_ORPHAN_DRAFT = false;
 export function getBridgeConfigDir(options = {}) {
   return (
     options.configDir ||
@@ -68,6 +70,20 @@ export function normalizeDefaultNewChatThinkingLevel(raw) {
   return { set: false, value: null };
 }
 
+export function normalizeAutoClearOrphanDraft(raw) {
+  if (raw === undefined) return { set: false, value: false };
+  if (typeof raw === 'boolean') return { set: true, value: raw };
+  if (typeof raw !== 'string') return { set: false, value: false };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'true' || trimmed === '1' || trimmed === 'yes' || trimmed === 'on') {
+    return { set: true, value: true };
+  }
+  if (trimmed === 'false' || trimmed === '0' || trimmed === 'no' || trimmed === 'off') {
+    return { set: true, value: false };
+  }
+  return { set: false, value: false };
+}
+
 export function loadBridgeConfig(options = {}) {
   const filePath = getBridgeConfigPath(options);
   if (!existsSync(filePath)) return {};
@@ -84,6 +100,10 @@ export function loadBridgeConfig(options = {}) {
     if (Object.hasOwn(parsed, 'defaultNewChatThinkingLevel')) {
       const levelNorm = normalizeDefaultNewChatThinkingLevel(parsed.defaultNewChatThinkingLevel);
       if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
+    }
+    if (Object.hasOwn(parsed, 'autoClearOrphanDraftOnDedicatedProfile')) {
+      const autoClearNorm = normalizeAutoClearOrphanDraft(parsed.autoClearOrphanDraftOnDedicatedProfile);
+      if (autoClearNorm.set) config.autoClearOrphanDraftOnDedicatedProfile = autoClearNorm.value;
     }
     return config;
   } catch {
@@ -103,6 +123,10 @@ export function saveBridgeConfig(updates = {}, options = {}) {
   if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'defaultNewChatThinkingLevel')) {
     const levelNorm = normalizeDefaultNewChatThinkingLevel(updates.defaultNewChatThinkingLevel);
     if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
+  }
+  if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'autoClearOrphanDraftOnDedicatedProfile')) {
+    const autoClearNorm = normalizeAutoClearOrphanDraft(updates.autoClearOrphanDraftOnDedicatedProfile);
+    if (autoClearNorm.set) config.autoClearOrphanDraftOnDedicatedProfile = autoClearNorm.value;
   }
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
@@ -180,6 +204,26 @@ export function resolveDefaultNewChatModel(options = {}) {
 
 export function resolveDefaultNewChatThinkingLevel(options = {}) {
   return resolveDefaultNewChatSettings(options).thinkingLevel;
+}
+
+/**
+ * Precedence: explicit option > GEMINI_BRIDGE_AUTO_CLEAR_ORPHAN_DRAFT env > config.json > false.
+ */
+export function resolveAutoClearOrphanDraftSettings(options = {}) {
+  const fileConfig = options.skipConfigFile ? {} : loadBridgeConfig(options);
+  return resolveSettingWithSource(
+    Object.hasOwn(options, 'autoClearOrphanDraftOnDedicatedProfile'),
+    options.autoClearOrphanDraftOnDedicatedProfile,
+    'GEMINI_BRIDGE_AUTO_CLEAR_ORPHAN_DRAFT',
+    Object.hasOwn(fileConfig, 'autoClearOrphanDraftOnDedicatedProfile'),
+    fileConfig.autoClearOrphanDraftOnDedicatedProfile,
+    normalizeAutoClearOrphanDraft,
+    DEFAULT_AUTO_CLEAR_ORPHAN_DRAFT
+  );
+}
+
+export function resolveAutoClearOrphanDraft(options = {}) {
+  return resolveAutoClearOrphanDraftSettings(options).value === true;
 }
 
 /**

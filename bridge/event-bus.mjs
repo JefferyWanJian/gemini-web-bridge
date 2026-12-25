@@ -15,6 +15,7 @@ const MAX_ACTIVE_ATTENTION_ENTRIES = 32;
 const EVENT_STORE_VERSION = 1;
 
 const CONVERSATION_ID_RE = /^[a-f0-9]{16}$/;
+const ROUTE_SCOPE_RE = /^\d+:(?:new|[a-f0-9]{16})$/;
 const SAFE_REASON_RE = /^[a-z0-9_:-]{1,64}$/i;
 const SAFE_DOWNLOAD_PATH_RE = /^\/attachments\/att_[a-zA-Z0-9]{6,64}(?:\/[^?#\s]*)?$/;
 const ALLOWED_KINDS = new Set(['image', 'video', 'file', 'canvas']);
@@ -28,6 +29,7 @@ export const ATTENTION_REASON_CODES = new Set([
   'GEMINI_BLOCKED',
   'GEMINI_RATE_LIMITED',
   'CONVERSATION_PENDING',
+  'DRAFT_PRESENT',
   'CIRCUIT_OPEN'
 ]);
 export const ATTENTION_SEVERITIES = new Set(['warning', 'error', 'info']);
@@ -101,6 +103,10 @@ export function sanitizeConversationId(value) {
   return typeof value === 'string' && CONVERSATION_ID_RE.test(value) ? value : null;
 }
 
+export function sanitizeRouteScope(value) {
+  return typeof value === 'string' && ROUTE_SCOPE_RE.test(value) ? value : null;
+}
+
 export function sanitizeShortLabel(value, maxChars = 128) {
   if (typeof value !== 'string') return null;
   const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
@@ -138,6 +144,7 @@ function sanitizeAttentionEvent(raw) {
   if (typeof raw.reasonCode !== 'string' || !ATTENTION_REASON_CODES.has(raw.reasonCode)) return null;
   if (typeof raw.severity !== 'string' || !ATTENTION_SEVERITIES.has(raw.severity)) return null;
   if (typeof raw.source !== 'string' || !ATTENTION_SOURCES.has(raw.source)) return null;
+  const scope = sanitizeRouteScope(raw.scope);
 
   return Object.freeze({
     cursor: raw.cursor,
@@ -146,6 +153,7 @@ function sanitizeAttentionEvent(raw) {
     reasonCode: raw.reasonCode,
     severity: raw.severity,
     source: raw.source,
+    ...(scope ? { scope } : {}),
     jobId: sanitizeAttentionLabel(raw.jobId, 80),
     channel: sanitizeAttentionLabel(raw.channel, 64),
     taskName: sanitizeAttentionLabel(raw.taskName, 128),
@@ -153,8 +161,9 @@ function sanitizeAttentionEvent(raw) {
   });
 }
 
-function attentionDedupKey(source, reasonCode) {
-  return `${source}:${reasonCode}`;
+function attentionDedupKey(source, reasonCode, scope = null) {
+  const cleanScope = sanitizeRouteScope(scope);
+  return cleanScope ? `${source}:${reasonCode}:${cleanScope}` : `${source}:${reasonCode}`;
 }
 
 function sanitizeActiveAttentionEntry(raw) {
@@ -163,10 +172,12 @@ function sanitizeActiveAttentionEntry(raw) {
   if (typeof raw.reasonCode !== 'string' || !ATTENTION_REASON_CODES.has(raw.reasonCode)) return null;
   if (typeof raw.severity !== 'string' || !ATTENTION_SEVERITIES.has(raw.severity)) return null;
   if (typeof raw.since !== 'string' || toTimestampMs(raw.since) === null) return null;
+  const scope = sanitizeRouteScope(raw.scope);
   return Object.freeze({
     source: raw.source,
     reasonCode: raw.reasonCode,
     severity: raw.severity,
+    ...(scope ? { scope } : {}),
     jobId: sanitizeAttentionLabel(raw.jobId, 80),
     channel: sanitizeAttentionLabel(raw.channel, 64),
     taskName: sanitizeAttentionLabel(raw.taskName, 128),
@@ -462,7 +473,10 @@ export function createEventBus(options = {}) {
       for (const value of Object.values(parsed.activeAttention)) {
         const cleanEntry = sanitizeActiveAttentionEntry(value);
         if (!cleanEntry) continue;
-        loadedAttention.set(attentionDedupKey(cleanEntry.source, cleanEntry.reasonCode), cleanEntry);
+        loadedAttention.set(
+          attentionDedupKey(cleanEntry.source, cleanEntry.reasonCode, cleanEntry.scope),
+          cleanEntry
+        );
         if (loadedAttention.size >= MAX_ACTIVE_ATTENTION_ENTRIES) break;
       }
     }
@@ -610,6 +624,7 @@ export function createEventBus(options = {}) {
     reasonCode,
     severity = 'warning',
     source,
+    scope = null,
     jobId = null,
     channel = null,
     taskName = null
@@ -618,7 +633,8 @@ export function createEventBus(options = {}) {
     if (!ATTENTION_SEVERITIES.has(severity)) return null;
     if (!ATTENTION_SOURCES.has(source)) return null;
 
-    const key = attentionDedupKey(source, reasonCode);
+    const cleanScope = sanitizeRouteScope(scope);
+    const key = attentionDedupKey(source, reasonCode, cleanScope);
     if (activeAttention.has(key)) return null;
 
     const nowDate = currentNowDate();
@@ -631,6 +647,7 @@ export function createEventBus(options = {}) {
       reasonCode,
       severity,
       source,
+      ...(cleanScope ? { scope: cleanScope } : {}),
       jobId,
       channel,
       taskName,
@@ -649,6 +666,7 @@ export function createEventBus(options = {}) {
         source: event.source,
         reasonCode: event.reasonCode,
         severity: event.severity,
+        ...(cleanScope ? { scope: cleanScope } : {}),
         jobId: event.jobId,
         channel: event.channel,
         taskName: event.taskName,
@@ -672,6 +690,7 @@ export function createEventBus(options = {}) {
   function resolveAttention({
     source,
     reasonCode = null,
+    scope = null,
     severity = 'info',
     jobId = null,
     channel = null,
@@ -681,13 +700,20 @@ export function createEventBus(options = {}) {
     if (reasonCode !== null && !ATTENTION_REASON_CODES.has(reasonCode)) return [];
     if (!ATTENTION_SEVERITIES.has(severity)) return [];
 
+    const cleanScope = sanitizeRouteScope(scope);
     const matchedKeys = [];
     if (reasonCode !== null) {
-      const key = attentionDedupKey(source, reasonCode);
+      const key = attentionDedupKey(source, reasonCode, cleanScope);
       if (activeAttention.has(key)) matchedKeys.push(key);
     } else {
       for (const [key, entry] of activeAttention) {
-        if (entry.source === source) matchedKeys.push(key);
+        if (entry.source !== source) continue;
+        // Scoped entries only clear when the exact same scope is verified clean.
+        if (entry.scope) {
+          if (cleanScope && entry.scope === cleanScope) matchedKeys.push(key);
+        } else {
+          matchedKeys.push(key);
+        }
       }
     }
     if (matchedKeys.length === 0) return [];
@@ -710,6 +736,7 @@ export function createEventBus(options = {}) {
         reasonCode: entry.reasonCode,
         severity,
         source: entry.source,
+        ...(entry.scope ? { scope: entry.scope } : {}),
         jobId: jobId ?? null,
         channel: channel ?? entry.channel ?? null,
         taskName: taskName ?? entry.taskName ?? null,

@@ -1,5 +1,5 @@
 import type { AttachmentPayload } from '../../shared/attachments';
-import type { AttachmentStatus, BridgeErrorCode } from '../../shared/types';
+import type { AttachmentStatus, BridgeErrorCode, DeliveryPhase } from '../../shared/types';
 
 export type GeminiTaskOutcome =
   | {
@@ -14,6 +14,7 @@ export type GeminiTaskOutcome =
       ok: false;
       code: BridgeErrorCode;
       message: string;
+      phase?: DeliveryPhase;
       diagnostics?: Record<string, unknown>;
     };
 

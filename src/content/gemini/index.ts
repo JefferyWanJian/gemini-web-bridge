@@ -36,6 +36,7 @@ function sendOutcome(taskId: string, outcome: GeminiTaskOutcome): void {
       taskId,
       code: outcome.code,
       message: outcome.message,
+      ...(outcome.phase ? { phase: outcome.phase } : {}),
       ...(outcome.diagnostics ? { diagnostics: outcome.diagnostics } : {})
     }
   };
@@ -64,7 +65,16 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     return false;
   }
 
-  const { taskId, prompt, newChat, route, timeoutMs, files } = message.payload;
+  const {
+    taskId,
+    prompt,
+    newChat,
+    route,
+    autoClearOrphanDraft,
+    autoClearBlockedReason,
+    timeoutMs,
+    files
+  } = message.payload;
   if (message.type === 'EXECUTE_FIXED_V2' && !route) {
     sendResponse({ ok: false });
     return false;
@@ -135,8 +145,17 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
     .sendAndStream(prompt, {
       newChat,
       route,
+      ...(autoClearOrphanDraft === true ? { autoClearOrphanDraft: true } : {}),
+      ...(autoClearBlockedReason ? { autoClearBlockedReason } : {}),
       taskTimeoutMs: timeoutMs,
       ...(Array.isArray(files) && files.length > 0 ? { files } : {}),
+      onDraftAudit: (audit) => {
+        const cmd: BridgeCommand = {
+          type: 'GEMINI_DRAFT_AUDIT',
+          payload: { taskId, audit }
+        };
+        void chrome.runtime.sendMessage(cmd).catch(() => undefined);
+      },
       onConversation: (id) => {
         conversationId = id;
         const cmd: BridgeCommand = { type: 'GEMINI_CONVERSATION', payload: { taskId, conversationId: id } };
@@ -208,10 +227,13 @@ chrome.runtime.onMessage.addListener((message: BridgeCommand, _sender, sendRespo
       const msg = err instanceof Error ? err.message : String(err);
       const diagnostics =
         err instanceof GeminiAdapterError ? err.diagnostics : undefined;
+      const phase =
+        err instanceof GeminiAdapterError ? err.phase : undefined;
       const outcome: GeminiTaskOutcome = {
         ok: false,
         code,
         message: msg,
+        ...(phase ? { phase } : {}),
         ...(diagnostics ? { diagnostics } : {})
       };
       tracker.finish(taskId, outcome);

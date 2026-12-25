@@ -12,6 +12,8 @@ import {
   BridgeErrorCode,
   CompletionGateDiagnostics,
   DEFAULT_LOCAL_BRIDGE_CONFIG,
+  DeliveryPhase,
+  DraftAuditEvent,
   LOCAL_BRIDGE_ALARM_NAME,
   LOCAL_BRIDGE_CONFIG_KEY,
   LocalBridgeConfig,
@@ -29,6 +31,8 @@ export interface LocalBridgeHandlers {
     newChat: boolean;
     accountIndex?: number | null;
     preferPopup?: boolean;
+    autoClearOrphanDraft?: boolean;
+    autoClearBlockedReason?: string;
     timeoutMs?: number;
     files?: UploadTransferPayload[];
   }) => Promise<{ taskId: string }>;
@@ -244,6 +248,7 @@ export class LocalBridgeClient {
           fixedModelSwitch: true,
           fixedNewChatModelSwitch: true,
           supportsFileUpload: true,
+          orphanDraftAutoClear: true,
           extensionVersion: version
         });
         this.sendStatusReport();
@@ -414,6 +419,8 @@ export class LocalBridgeClient {
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
             preferPopup: msg.preferPopup,
+            ...(msg.autoClearOrphanDraft === true ? { autoClearOrphanDraft: true } : {}),
+            ...(msg.autoClearBlockedReason ? { autoClearBlockedReason: msg.autoClearBlockedReason } : {}),
             timeoutMs: msg.timeoutMs,
             ...(Array.isArray(msg.files) && msg.files.length > 0 ? { files: msg.files } : {})
           });
@@ -522,7 +529,8 @@ export class LocalBridgeClient {
     taskId: string,
     code: BridgeErrorCode,
     message: string,
-    diagnostics?: Record<string, unknown>
+    diagnostics?: Record<string, unknown>,
+    phase?: DeliveryPhase
   ): void {
     const requestId = this.cleanupMapping(taskId);
     if (!requestId) {
@@ -535,9 +543,21 @@ export class LocalBridgeClient {
       taskId,
       code,
       message,
+      ...(phase ? { phase } : {}),
       ...(diagnostics ? { diagnostics } : {})
     });
     this.sendStatusReport();
+  }
+
+  notifyDraftAudit(taskId: string, audit: DraftAuditEvent): void {
+    const requestId = this.taskToRequest.get(taskId);
+    if (!requestId) return;
+    this.send({
+      type: 'TASK_DRAFT_AUDIT',
+      requestId,
+      taskId,
+      audit
+    });
   }
 
   notifyEmergencyStop(): void {

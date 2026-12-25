@@ -45,6 +45,16 @@ Muse 是否透传自定义字段须在实际连接器确认。三个固定任务
 
 `INVALID_CONVERSATION` 表示目标格式非法。`CONVERSATION_NOT_FOUND`、`CONVERSATION_NAVIGATION_FAILED` 或 `TAB_NAVIGATED` 表示无法确认页面、历史、输入框或导航状态。已有草稿会阻止发送。`CONVERSATION_MISMATCH` 表示返回 ID 异常。先检查登录账号和对话访问权限。扩展不会自动重投执行命令。客户端应关闭自动重试，失败后先核对网页是否已提交，独立 HTTP 请求不做内容去重。
 
+### 孤立草稿自动清理（默认关闭，仅限专用 Muse 浏览器配置）
+
+在 `config.json` 中显式设置 `"autoClearOrphanDraftOnDedicatedProfile": true`（或设置环境变量 `GEMINI_BRIDGE_AUTO_CLEAR_ORPHAN_DRAFT=true`，优先级：显式选项 > 环境变量 > `config.json` > 默认 `false`）后，且已连接扩展声明 `orphanDraftAutoClear: true` 能力时，daemon 仅在以下条件全部满足时允许自动清理残留草稿并继续单次发送：
+
+1. 目标路由作用域（`accountIndex:id|new`）在 daemon 状态与 `jobs.json` 中**没有**未解决的 `delivery: "unknown"` 记录；
+2. 当前页面**没有**可见 Stop 按钮 / 正在生成的任务，且精确匹配目标路由与账号；
+3. 清理后短暂复核（约 250ms）确认输入框保持为空且草稿未回弹，并记录不含任何提示词/草稿正文或凭据的元数据审计日志 `draft_auto_cleared`（`scope`、`draftLength`、`hashPrefix`、`lineCount`）。
+
+若任一条件不满足，仍会 **fail closed** 返回 `409 DRAFT_PRESENT` 并附带具体原因（`unresolved_unknown_guard` / `generation_active` / `clear_failed`）。默认关闭以保护人工草稿。
+
 ## 架构说明
 
 项目由三层松耦合组件组成，全部运行在用户本机，不依赖任何远端中转服务器：

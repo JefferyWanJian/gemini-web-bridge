@@ -1,6 +1,12 @@
 import type { AttachmentPayload, UploadTransferPayload } from './attachments';
 import type { GeminiModelMode, GeminiThinkingLevel } from './conversation';
-import { AttachmentStatus, BridgeErrorCode, CompletionGateDiagnostics } from './types';
+import {
+  AttachmentStatus,
+  BridgeErrorCode,
+  CompletionGateDiagnostics,
+  DeliveryPhase,
+  DraftAuditEvent
+} from './types';
 
 export type DaemonToExtensionMessage =
   | {
@@ -17,6 +23,8 @@ export type DaemonToExtensionMessage =
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
+      autoClearOrphanDraft?: boolean;
+      autoClearBlockedReason?: string;
       timeoutMs?: number;
       files?: UploadTransferPayload[];
     }
@@ -47,6 +55,7 @@ export type ExtensionToDaemonMessage =
       fixedModelSwitch: true;
       fixedNewChatModelSwitch?: boolean;
       supportsFileUpload?: boolean;
+      orphanDraftAutoClear?: boolean;
       extensionVersion: string;
     }
   | {
@@ -83,7 +92,14 @@ export type ExtensionToDaemonMessage =
       taskId: string | null;
       code: BridgeErrorCode;
       message: string;
+      phase?: DeliveryPhase;
       diagnostics?: Record<string, unknown>;
+    }
+  | {
+      type: 'TASK_DRAFT_AUDIT';
+      requestId: string;
+      taskId: string;
+      audit: DraftAuditEvent;
     }
   | {
       type: 'STATUS_REPORT';

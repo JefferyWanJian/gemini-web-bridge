@@ -7,6 +7,7 @@ import {
   sanitizeAttachmentMetadata,
   sanitizeConversationId,
   sanitizeDelivery,
+  sanitizeRouteScope,
   sanitizeSafeText,
   sanitizeShortLabel,
   sanitizeStatus,
@@ -77,6 +78,10 @@ function sanitizeJobRecord(raw, maxPreviewChars = DEFAULT_MAX_PREVIEW_CHARS) {
     cursor: sanitizeCursor(raw.cursor),
     terminalCursor: sanitizeCursor(raw.terminalCursor)
   };
+  const routeScope = sanitizeRouteScope(raw.routeScope);
+  if (routeScope) {
+    record.routeScope = routeScope;
+  }
   if (raw.lateResult === true) {
     record.lateResult = true;
   }
@@ -109,6 +114,9 @@ export function projectJob(record) {
     cursor: record.cursor ?? null,
     terminalCursor: record.terminalCursor ?? null
   };
+  if (record.routeScope) {
+    out.routeScope = record.routeScope;
+  }
   if (record.lateResult === true) {
     out.lateResult = true;
   }

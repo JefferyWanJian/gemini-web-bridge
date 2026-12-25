@@ -12,11 +12,18 @@ export interface InjectResult {
   diffKind?: TextDiffKind;
 }
 
+export interface ClearInputOptions {
+  guard?: (el: HTMLElement) => boolean;
+}
+
 export interface AsyncInjectOptions {
   signal?: AbortSignal;
   pollIntervalMs?: number;
   attemptWaitMs?: number;
   finalAttemptWaitMs?: number;
+  canMutate?: (el: HTMLElement) => boolean;
+  onBeforeMutate?: (el: HTMLElement) => void;
+  onAfterMutate?: (el: HTMLElement) => void;
 }
 
 const ZERO_WIDTH_RE = /[\u200b-\u200d\u2060\ufeff]/g;
@@ -124,9 +131,16 @@ export function readInputText(el: HTMLElement): string {
   return normalizeNewlinesAndSpaces(readNodeTextPreservingBreaks(el)).trim();
 }
 
-export function clearInputElement(el: HTMLElement): boolean {
+export function clearInputElement(el: HTMLElement, opts?: ClearInputOptions): boolean {
   try {
+    if (opts?.guard && !opts.guard(el)) {
+      return false;
+    }
     el.focus();
+    // Re-check guard after focus in case focus triggered a remount or user activity.
+    if (!el.isConnected || (opts?.guard && !opts.guard(el))) {
+      return false;
+    }
     if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
       const proto =
         el instanceof HTMLTextAreaElement
@@ -163,6 +177,9 @@ export function clearInputElement(el: HTMLElement): boolean {
       doc.execCommand('delete', false);
     }
     if (readInputText(el).length > 0) {
+      if (!el.isConnected || (opts?.guard && !opts.guard(el))) {
+        return false;
+      }
       el.replaceChildren();
       el.dispatchEvent(
         typeof InputEvent === 'function'
@@ -194,13 +211,19 @@ export function isButtonEnabled(btn: HTMLElement | null): boolean {
   return true;
 }
 
-function tryExecCommandInsert(el: HTMLElement, text: string): boolean {
+function tryExecCommandInsert(
+  el: HTMLElement,
+  text: string,
+  guard?: (el: HTMLElement) => boolean
+): boolean {
   const doc = el.ownerDocument;
   if (!doc || typeof doc.execCommand !== 'function') {
     return false;
   }
   try {
+    if (guard && !guard(el)) return false;
     el.focus();
+    if (!el.isConnected || (guard && !guard(el))) return false;
     const sel = doc.getSelection?.();
     if (sel) {
       const range = doc.createRange();
@@ -214,9 +237,15 @@ function tryExecCommandInsert(el: HTMLElement, text: string): boolean {
   }
 }
 
-function tryNativeSetter(el: HTMLElement, text: string): boolean {
+function tryNativeSetter(
+  el: HTMLElement,
+  text: string,
+  guard?: (el: HTMLElement) => boolean
+): boolean {
   try {
+    if (guard && !guard(el)) return false;
     el.focus();
+    if (!el.isConnected || (guard && !guard(el))) return false;
     if (el instanceof HTMLTextAreaElement) {
       const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
       if (desc?.set) {
@@ -244,11 +273,19 @@ function tryNativeSetter(el: HTMLElement, text: string): boolean {
   }
 }
 
-function tryPasteEvent(el: HTMLElement, text: string): boolean {
+function tryPasteEvent(
+  el: HTMLElement,
+  text: string,
+  guard?: (el: HTMLElement) => boolean
+): boolean {
   try {
+    if (guard && !guard(el)) return false;
     // Clear previous attempt output first so paste never appends/duplicates text.
-    clearInputElement(el);
+    if (guard && !clearInputElement(el, { guard })) return false;
+    if (!guard) clearInputElement(el);
+    if (!el.isConnected || (guard && !guard(el))) return false;
     el.focus();
+    if (!el.isConnected || (guard && !guard(el))) return false;
     const dt = typeof DataTransfer === 'function' ? new DataTransfer() : null;
     if (dt) {
       dt.setData('text/plain', text);
@@ -263,6 +300,7 @@ function tryPasteEvent(el: HTMLElement, text: string): boolean {
         : new Event('paste', { bubbles: true, cancelable: true });
     el.dispatchEvent(pasteEvt);
     if (!readInputText(el)) {
+      if (!el.isConnected || (guard && !guard(el))) return false;
       el.textContent = text;
       el.dispatchEvent(
         typeof InputEvent === 'function'
@@ -325,11 +363,15 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function buildInjectAttempts(inputEl: HTMLElement, text: string) {
+function buildInjectAttempts(
+  inputEl: HTMLElement,
+  text: string,
+  guard?: (el: HTMLElement) => boolean
+) {
   return [
-    { name: 'execCommand' as const, run: () => tryExecCommandInsert(inputEl, text) },
-    { name: 'nativeSetter' as const, run: () => tryNativeSetter(inputEl, text) },
-    { name: 'paste' as const, run: () => tryPasteEvent(inputEl, text) }
+    { name: 'execCommand' as const, run: () => tryExecCommandInsert(inputEl, text, guard) },
+    { name: 'nativeSetter' as const, run: () => tryNativeSetter(inputEl, text, guard) },
+    { name: 'paste' as const, run: () => tryPasteEvent(inputEl, text, guard) }
   ];
 }
 
@@ -401,16 +443,29 @@ export async function injectTextAndVerifyAsync(
   const pollIntervalMs = opts.pollIntervalMs ?? 50;
   const attemptWaitMs = opts.attemptWaitMs ?? 400;
   const finalAttemptWaitMs = opts.finalAttemptWaitMs ?? 700;
-  const attempts = buildInjectAttempts(inputEl, text);
+  const canMutate = opts.canMutate;
+  const attempts = buildInjectAttempts(inputEl, text, canMutate);
   let lastSnap: InjectSnapshot = inspectInjectState(inputEl, sendBtnGetter, text);
 
   for (let i = 0; i < attempts.length; i++) {
-    if (opts.signal?.aborted) {
+    if (opts.signal?.aborted || !inputEl.isConnected) {
+      break;
+    }
+    if (canMutate && !canMutate(inputEl)) {
       break;
     }
     const attempt = attempts[i]!;
-    const ran = attempt.run();
+    opts.onBeforeMutate?.(inputEl);
+    let ran = false;
+    try {
+      ran = attempt.run();
+    } finally {
+      opts.onAfterMutate?.(inputEl);
+    }
     if (!ran) {
+      if (canMutate && !canMutate(inputEl)) {
+        break;
+      }
       continue;
     }
     const waitMs = i === attempts.length - 1 ? finalAttemptWaitMs : attemptWaitMs;
@@ -427,7 +482,12 @@ export async function injectTextAndVerifyAsync(
           diffKind: lastSnap.diffKind
         };
       }
-      if (!inputEl.isConnected || opts.signal?.aborted || Date.now() >= deadline) {
+      if (
+        !inputEl.isConnected ||
+        opts.signal?.aborted ||
+        (canMutate && !canMutate(inputEl)) ||
+        Date.now() >= deadline
+      ) {
         break;
       }
       await sleepWithAbort(pollIntervalMs, opts.signal);

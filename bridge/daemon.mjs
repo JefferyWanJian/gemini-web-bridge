@@ -7,6 +7,7 @@ import { AttachmentStore, buildContentDisposition } from './attachment-store.mjs
 import { DEFAULT_HOST, ensureAuthConfig } from './auth.mjs';
 import {
   persistPublicBaseUrlFromEnv,
+  resolveAutoClearOrphanDraft,
   resolveDefaultNewChatSettings,
   resolvePublicBaseUrl
 } from './bridge-config.mjs';
@@ -19,6 +20,7 @@ import {
   sanitizeAttachmentMetadata,
   sanitizeConversationId,
   sanitizeDelivery,
+  sanitizeRouteScope,
   sanitizeSafeText,
   sanitizeShortLabel
 } from './event-bus.mjs';
@@ -117,10 +119,39 @@ const PRE_SUBMIT_ERROR_CODES = new Set([
   'INJECT_VERIFY_FAILED'
 ]);
 
-function resolveFailureDelivery(code, { dispatched = false, explicit = null } = {}) {
+const VALID_DELIVERY_PHASES = new Set(['pre_submit', 'submit_intent', 'post_submit', 'indeterminate']);
+
+function sanitizeDeliveryPhase(value) {
+  return typeof value === 'string' && VALID_DELIVERY_PHASES.has(value) ? value : null;
+}
+
+function routeScopeKey(binding) {
+  const acct =
+    Number.isInteger(binding?.accountIndex) && binding.accountIndex >= 0
+      ? binding.accountIndex
+      : Number.isInteger(binding?.account) && binding.account >= 0
+        ? binding.account
+        : 0;
+  const id =
+    typeof binding?.id === 'string' && CONVERSATION_ID_RE.test(binding.id) ? binding.id : 'new';
+  return `${acct}:${id}`;
+}
+
+function resolveFailureDelivery(code, { dispatched = false, explicit = null, phase = null } = {}) {
   const cleanExplicit = sanitizeDelivery(explicit);
   if (cleanExplicit) return cleanExplicit;
   if (!dispatched) return 'not_sent';
+  const cleanPhase = sanitizeDeliveryPhase(phase);
+  if (
+    cleanPhase === 'submit_intent' ||
+    cleanPhase === 'post_submit' ||
+    cleanPhase === 'indeterminate'
+  ) {
+    return 'unknown';
+  }
+  if (code === 'DRAFT_PRESENT') {
+    return 'not_sent';
+  }
   if (typeof code === 'string' && PRE_SUBMIT_ERROR_CODES.has(code)) {
     return 'not_sent';
   }
@@ -225,8 +256,15 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'hasDraft',
   'draftMatches',
   'draftCleared',
+  'draftReappeared',
   'draftLength',
   'draftHash',
+  'hashPrefix',
+  'lineCount',
+  'scope',
+  'deliveryPhase',
+  'repairAttempts',
+  'repairOutcome',
   'isBridgeOwned',
   'bridgeDraftHash',
   'bridgeDraftTimestamp',
@@ -514,6 +552,8 @@ export function createBridgeDaemon(options = {}) {
   let supportsModelSwitch = false;
   let supportsNewChatModelSwitch = false;
   let supportsFileUpload = false;
+  let supportsOrphanDraftAutoClear = false;
+  const syncUnknownScopes = new Set();
   const skipConfigFile = Boolean(options.ephemeral && !options.configDir && !options.configPath);
   const configResolveOptions = skipConfigFile ? { ...options, skipConfigFile: true } : options;
   const authConfig = ensureAuthConfig(options);
@@ -776,6 +816,9 @@ export function createBridgeDaemon(options = {}) {
       hasExistingJob: Boolean(entry.jobId),
       binding: entry.binding || null,
       route: entry.route || null,
+      routeScope: sanitizeRouteScope(
+        entry.routeScope ?? (entry.binding ? routeScopeKey(entry.binding) : null)
+      ),
       channel: sanitizeShortLabel(entry.channel, 64),
       taskName: sanitizeShortLabel(entry.taskName ?? entry.route?.name, 128),
       conversationId: sanitizeConversationId(entry.binding?.id ?? entry.route?.id),
@@ -882,7 +925,8 @@ export function createBridgeDaemon(options = {}) {
     const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
     const delivery = resolveFailureDelivery(code, {
       dispatched: Boolean(entry.dispatchedAt),
-      explicit: err?.delivery ?? null
+      explicit: err?.delivery ?? null,
+      phase: err?.phase ?? null
     });
     if (err && typeof err === 'object' && !err.delivery) {
       err.delivery = delivery;
@@ -893,6 +937,7 @@ export function createBridgeDaemon(options = {}) {
       code === 'CONVERSATION_SWITCH_TIMEOUT';
     const terminalStatus = isTimeout ? 'timed_out' : 'failed';
     const conversationId = sanitizeConversationId(entry.binding?.id ?? entry.route?.id);
+    const routeScope = sanitizeRouteScope(entry.routeScope ?? (entry.binding ? routeScopeKey(entry.binding) : null));
     const errorMessage = sanitizeSafeText(err?.message || code);
     const evt = eventBus.publish({
       eventType: `job.${terminalStatus}`,
@@ -912,6 +957,7 @@ export function createBridgeDaemon(options = {}) {
       delivery,
       taskId,
       conversationId,
+      ...(routeScope ? { routeScope } : {}),
       errorCode: code,
       errorMessage,
       terminalCursor: evt?.cursor ?? null
@@ -1038,6 +1084,7 @@ export function createBridgeDaemon(options = {}) {
           resolveAttentionSafe({
             source: 'gemini',
             severity: 'info',
+            scope: candidate.routeScope ?? (candidate.binding ? routeScopeKey(candidate.binding) : null),
             jobId: candidate.jobId,
             channel: candidate.channel,
             taskName: candidate.taskName
@@ -1084,7 +1131,8 @@ export function createBridgeDaemon(options = {}) {
     }
     const taskId = typeof msg.taskId === 'string' && msg.taskId ? msg.taskId : candidate.taskId;
     const errorMessage = sanitizeSafeText(msg.message || code);
-    const delivery = resolveFailureDelivery(code, { dispatched: true });
+    const phase = sanitizeDeliveryPhase(msg.phase);
+    const delivery = resolveFailureDelivery(code, { dispatched: true, phase });
     const nowIso = new Date(nowMsFn()).toISOString();
     try {
       const evt = eventBus.publish({
@@ -1115,6 +1163,7 @@ export function createBridgeDaemon(options = {}) {
         requestId: candidate.requestId,
         taskId: taskId || existing?.taskId || null,
         conversationId: candidate.conversationId || existing?.conversationId || null,
+        ...(candidate.routeScope ? { routeScope: candidate.routeScope } : {}),
         status: 'failed',
         delivery,
         errorCode: code,
@@ -1129,6 +1178,16 @@ export function createBridgeDaemon(options = {}) {
           reasonCode: code,
           severity: code === 'GEMINI_RATE_LIMITED' ? 'warning' : 'error',
           source: 'gemini',
+          jobId: candidate.jobId,
+          channel: candidate.channel,
+          taskName: candidate.taskName
+        });
+      } else if (code === 'DRAFT_PRESENT') {
+        emitAttentionSafe({
+          reasonCode: 'DRAFT_PRESENT',
+          severity: 'warning',
+          source: 'gemini',
+          scope: candidate.routeScope ?? (candidate.binding ? routeScopeKey(candidate.binding) : null),
           jobId: candidate.jobId,
           channel: candidate.channel,
           taskName: candidate.taskName
@@ -1196,6 +1255,7 @@ export function createBridgeDaemon(options = {}) {
       resolveAttentionSafe({
         source: 'gemini',
         severity: 'info',
+        scope: current.routeScope ?? (current.binding ? routeScopeKey(current.binding) : null),
         jobId: current.jobId ?? null,
         channel: sanitizeShortLabel(current.channel, 64),
         taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
@@ -1216,13 +1276,21 @@ export function createBridgeDaemon(options = {}) {
       const code = typeof err?.code === 'string' && err.code ? err.code : 'INTERNAL_ERROR';
       const delivery = resolveFailureDelivery(code, {
         dispatched: Boolean(current.dispatchedAt),
-        explicit: err?.delivery ?? null
+        explicit: err?.delivery ?? null,
+        phase: err?.phase ?? null
       });
       if (err && typeof err === 'object' && !err.delivery) {
         err.delivery = delivery;
       }
+      const routeScope = sanitizeRouteScope(
+        current.routeScope ?? (current.binding ? routeScopeKey(current.binding) : null)
+      );
+      if (delivery === 'unknown' && !current.jobId && routeScope) {
+        syncUnknownScopes.add(routeScope);
+      }
       const httpStatus = Number.isInteger(err?.statusCode) ? err.statusCode : mapTaskErrorStatus(code);
       const diagnostics = sanitizeDiagnosticsForLog(err?.diagnostics);
+      const phase = sanitizeDeliveryPhase(err?.phase);
       const record = {
         ts: new Date().toISOString(),
         event: 'request_failed',
@@ -1231,6 +1299,7 @@ export function createBridgeDaemon(options = {}) {
         route: sanitizeRouteForLog(current),
         code,
         delivery,
+        ...(phase ? { phase } : {}),
         httpStatus,
         ...(diagnostics ? { diagnostics } : {})
       };
@@ -1247,6 +1316,16 @@ export function createBridgeDaemon(options = {}) {
           reasonCode: code,
           severity: code === 'GEMINI_RATE_LIMITED' ? 'warning' : 'error',
           source: 'gemini',
+          jobId: current.jobId ?? null,
+          channel: sanitizeShortLabel(current.channel, 64),
+          taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
+        });
+      } else if (code === 'DRAFT_PRESENT') {
+        emitAttentionSafe({
+          reasonCode: 'DRAFT_PRESENT',
+          severity: 'warning',
+          source: 'gemini',
+          scope: routeScope,
           jobId: current.jobId ?? null,
           channel: sanitizeShortLabel(current.channel, 64),
           taskName: sanitizeShortLabel(current.taskName ?? current.route?.name, 128)
@@ -1353,6 +1432,7 @@ export function createBridgeDaemon(options = {}) {
     socketCloseReasons.delete(ws);
     extensionWs = null;
     extensionStale = false;
+    supportsOrphanDraftAutoClear = false;
     const info =
       override ||
       {
@@ -1449,6 +1529,25 @@ export function createBridgeDaemon(options = {}) {
     dispatchNextNow();
   }
 
+  function hasUnresolvedUnknownForScope(scope) {
+    if (!scope) return true;
+    if (syncUnknownScopes.has(scope)) return true;
+    try {
+      const recent = jobStore.listRecent(MAX_LIST_JOBS_LIMIT);
+      for (const job of recent) {
+        if (job.delivery !== 'unknown') continue;
+        const jobScope =
+          sanitizeRouteScope(job.routeScope) ??
+          (job.conversationId ? `0:${job.conversationId}` : '0:new');
+        if (jobScope === scope) return true;
+      }
+    } catch {
+      // Fail closed if job store cannot be inspected.
+      return true;
+    }
+    return false;
+  }
+
   function dispatchNextNow() {
     if (activeRequest || pendingQueue.length === 0) return;
     if (getExtensionAvailabilityError()) {
@@ -1511,6 +1610,7 @@ export function createBridgeDaemon(options = {}) {
     }
     lastDispatchAt = Date.now();
     next.dispatchedAt = lastDispatchAt;
+    next.routeScope = routeScopeKey(next.binding);
     next.accepted = false;
     next.chunksReceived = 0;
     next.lastChunkAt = null;
@@ -1530,7 +1630,8 @@ export function createBridgeDaemon(options = {}) {
       jobStore.update(next.jobId, {
         status: 'started',
         delivery: 'unknown',
-        conversationId: boundConversationId
+        conversationId: boundConversationId,
+        routeScope: next.routeScope
       });
     }
 
@@ -1628,6 +1729,11 @@ export function createBridgeDaemon(options = {}) {
     }, next.timeoutMs + requestTtlGraceMs);
     next.ttlTimer.unref?.();
 
+    const autoClearEnabled = resolveAutoClearOrphanDraft(configResolveOptions);
+    const autoClearBlockedReason =
+      autoClearEnabled && supportsOrphanDraftAutoClear && hasUnresolvedUnknownForScope(next.routeScope)
+        ? 'unresolved_unknown_guard'
+        : null;
     extensionWs.sendJson({
       type: 'ASK_GEMINI',
       requestId: next.requestId,
@@ -1638,6 +1744,11 @@ export function createBridgeDaemon(options = {}) {
       ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
       accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true,
+      ...(supportsOrphanDraftAutoClear && autoClearEnabled
+        ? autoClearBlockedReason
+          ? { autoClearOrphanDraft: false, autoClearBlockedReason }
+          : { autoClearOrphanDraft: true }
+        : {}),
       timeoutMs: next.timeoutMs,
       ...(next.uploadFiles?.length > 0 ? { files: next.uploadFiles } : {})
     });
@@ -1803,6 +1914,7 @@ export function createBridgeDaemon(options = {}) {
         supportsModelSwitch = msg.fixedModelSwitch === true;
         supportsNewChatModelSwitch = msg.fixedNewChatModelSwitch === true;
         supportsFileUpload = msg.supportsFileUpload === true;
+        supportsOrphanDraftAutoClear = msg.orphanDraftAutoClear === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
         return;
@@ -1986,6 +2098,48 @@ export function createBridgeDaemon(options = {}) {
         }
         return;
 
+      case 'TASK_DRAFT_AUDIT': {
+        if (!activeRequest || activeRequest.requestId !== msg.requestId) return;
+        const audit = msg.audit;
+        if (!audit || typeof audit !== 'object' || audit.event !== 'draft_auto_cleared') return;
+        const scope = sanitizeRouteScope(audit.scope);
+        const draftLength =
+          Number.isInteger(audit.draftLength) && audit.draftLength >= 0 ? audit.draftLength : null;
+        const hashPrefix =
+          typeof audit.hashPrefix === 'string' && /^[a-f0-9]{1,16}$/i.test(audit.hashPrefix)
+            ? audit.hashPrefix.toLowerCase().slice(0, 8)
+            : null;
+        const lineCount =
+          Number.isInteger(audit.lineCount) && audit.lineCount >= 0 ? audit.lineCount : null;
+        const auditRecord = {
+          ts: new Date().toISOString(),
+          event: 'draft_auto_cleared',
+          requestId: activeRequest.requestId,
+          taskId: typeof msg.taskId === 'string' ? msg.taskId : activeRequest.taskId ?? null,
+          scope,
+          draftLength,
+          hashPrefix,
+          lineCount
+        };
+        try {
+          logger(`[GeminiWebBridge] draft_auto_cleared ${JSON.stringify(auditRecord)}`);
+        } catch {
+          // ignore logging failures
+        }
+        if (scope) {
+          resolveAttentionSafe({
+            source: 'gemini',
+            reasonCode: 'DRAFT_PRESENT',
+            scope,
+            severity: 'info',
+            jobId: activeRequest.jobId ?? null,
+            channel: sanitizeShortLabel(activeRequest.channel, 64),
+            taskName: sanitizeShortLabel(activeRequest.taskName ?? activeRequest.route?.name, 128)
+          });
+        }
+        return;
+      }
+
       case 'TASK_ERROR':
         if (activeRequest && activeRequest.requestId === msg.requestId) {
           if (typeof msg.taskId === 'string') {
@@ -1997,10 +2151,15 @@ export function createBridgeDaemon(options = {}) {
           }
           const code = typeof msg.code === 'string' && msg.code ? msg.code : 'INTERNAL_ERROR';
           const statusCode = mapTaskErrorStatus(code);
-          const diagnostics = sanitizeDiagnosticsForLog(msg.diagnostics);
+          const phase = sanitizeDeliveryPhase(msg.phase);
+          const diagnostics = sanitizeDiagnosticsForLog({
+            ...(msg.diagnostics && typeof msg.diagnostics === 'object' ? msg.diagnostics : {}),
+            ...(phase ? { deliveryPhase: phase } : {})
+          });
           const err = Object.assign(new Error(msg.message || 'Gemini Web execution failed'), {
             statusCode,
             code,
+            ...(phase ? { phase } : {}),
             ...(diagnostics ? { diagnostics } : {})
           });
           finishActiveRequest({ ok: false, error: err });
@@ -2130,6 +2289,7 @@ export function createBridgeDaemon(options = {}) {
       fixedModelSwitch: supportsModelSwitch && isExtensionHealthy(),
       fixedNewChatModelSwitch: supportsNewChatModelSwitch && isExtensionHealthy(),
       supportsFileUpload: supportsFileUpload && isExtensionHealthy(),
+      orphanDraftAutoClear: supportsOrphanDraftAutoClear && isExtensionHealthy(),
       extensionLastSeenAgeMs:
         extensionLastSeenAt === null ? null : Math.max(0, now - extensionLastSeenAt),
       extensionLastPongAgeMs:
@@ -3153,6 +3313,7 @@ export function createBridgeDaemon(options = {}) {
     supportsModelSwitch = false;
     supportsNewChatModelSwitch = false;
     supportsFileUpload = false;
+    supportsOrphanDraftAutoClear = false;
     extensionWs = ws;
     extensionStale = false;
     extensionLastError = null;

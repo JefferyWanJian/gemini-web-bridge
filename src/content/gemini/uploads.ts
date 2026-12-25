@@ -50,11 +50,17 @@ const UPLOAD_ERROR_SELECTOR = [
   '.error-message-container'
 ].join(', ');
 
+export interface CleanupChipsOptions {
+  guard?: () => boolean;
+  ownedChips?: Set<Element>;
+}
+
 export interface UploadInjectionSession {
   composerRoot: HTMLElement;
   inputEl: HTMLInputElement;
   inputEls: HTMLInputElement[];
   baselineChips: Set<Element>;
+  ownedChips: Set<Element>;
   expectedCount: number;
   cleanup: () => boolean;
 }
@@ -339,13 +345,27 @@ function hasVisibleUploadError(composerRoot: ParentNode): boolean {
 export function cleanupBridgeAttachmentChips(
   composerRoot: ParentNode,
   baselineChips: Set<Element>,
-  inputEl?: HTMLInputElement | HTMLInputElement[] | null
+  inputEl?: HTMLInputElement | HTMLInputElement[] | null,
+  opts?: CleanupChipsOptions
 ): boolean {
+  if (opts?.guard && !opts.guard()) {
+    return false;
+  }
   let ok = true;
   try {
+    const ownedChips = opts?.ownedChips;
+    const enforceOwned = Boolean(ownedChips && ownedChips.size > 0);
     const currentChips = getComposerAttachmentChips(composerRoot);
     const addedChips = currentChips.filter((chip) => !baselineChips.has(chip));
     for (const chip of addedChips) {
+      if (opts?.guard && !opts.guard()) {
+        return false;
+      }
+      // Never remove unknown/human chips once owned chip identities have been recorded.
+      if (enforceOwned && !ownedChips!.has(chip)) {
+        ok = false;
+        continue;
+      }
       const dismissBtn = findChipDismissButton(chip);
       if (!dismissBtn) {
         ok = false;
@@ -364,7 +384,7 @@ export function cleanupBridgeAttachmentChips(
       }
     }
     const remaining = getComposerAttachmentChips(composerRoot).filter(
-      (chip) => !baselineChips.has(chip)
+      (chip) => !baselineChips.has(chip) && (!enforceOwned || ownedChips!.has(chip))
     );
     if (remaining.length > 0) {
       ok = false;
@@ -378,7 +398,8 @@ export function cleanupBridgeAttachmentChips(
 export function injectFilesIntoComposer(
   doc: Document,
   composerRoot: HTMLElement,
-  files: File[]
+  files: File[],
+  opts?: { cleanupGuard?: () => boolean }
 ): UploadInjectionSession {
   const groups = new Map<HTMLInputElement, File[]>();
   for (const file of files) {
@@ -389,6 +410,7 @@ export function injectFilesIntoComposer(
   }
   const inputEls = Array.from(groups.keys());
   const baselineChips = new Set<Element>(getComposerAttachmentChips(composerRoot));
+  const ownedChips = new Set<Element>();
   const view = doc.defaultView;
   const DataTransferCtor =
     (view as (Window & typeof globalThis) | null)?.DataTransfer ??
@@ -413,7 +435,10 @@ export function injectFilesIntoComposer(
       inputEl.dispatchEvent(new Event('input', { bubbles: true }));
     }
   } catch {
-    const cleanupOk = cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls);
+    const cleanupOk = cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls, {
+      ownedChips,
+      guard: opts?.cleanupGuard
+    });
     throw {
       code: 'UPLOAD_FAILED' as BridgeErrorCode,
       message: '无法通过 DataTransfer 注入待上传文件',
@@ -426,8 +451,13 @@ export function injectFilesIntoComposer(
     inputEl: inputEls[0]!,
     inputEls,
     baselineChips,
+    ownedChips,
     expectedCount: files.length,
-    cleanup: () => cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls)
+    cleanup: () =>
+      cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEls, {
+        ownedChips,
+        guard: opts?.cleanupGuard
+      })
   };
 }
 
@@ -435,9 +465,11 @@ export function injectFilesIntoInput(
   doc: Document,
   inputEl: HTMLInputElement,
   files: File[],
-  composerRoot: HTMLElement
+  composerRoot: HTMLElement,
+  opts?: { cleanupGuard?: () => boolean }
 ): UploadInjectionSession {
   const baselineChips = new Set<Element>(getComposerAttachmentChips(composerRoot));
+  const ownedChips = new Set<Element>();
   const view = doc.defaultView;
   const DataTransferCtor =
     (view as (Window & typeof globalThis) | null)?.DataTransfer ??
@@ -460,7 +492,10 @@ export function injectFilesIntoInput(
     inputEl.dispatchEvent(new Event('change', { bubbles: true }));
     inputEl.dispatchEvent(new Event('input', { bubbles: true }));
   } catch {
-    const cleanupOk = cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEl);
+    const cleanupOk = cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEl, {
+      ownedChips,
+      guard: opts?.cleanupGuard
+    });
     throw {
       code: 'UPLOAD_FAILED' as BridgeErrorCode,
       message: '无法通过 DataTransfer 注入待上传文件',
@@ -473,8 +508,13 @@ export function injectFilesIntoInput(
     inputEl,
     inputEls: [inputEl],
     baselineChips,
+    ownedChips,
     expectedCount: files.length,
-    cleanup: () => cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEl)
+    cleanup: () =>
+      cleanupBridgeAttachmentChips(composerRoot, baselineChips, inputEl, {
+        ownedChips,
+        guard: opts?.cleanupGuard
+      })
   };
 }
 
@@ -547,6 +587,11 @@ export async function waitForUploadsReady(
 
     const currentChips = getComposerAttachmentChips(session.composerRoot);
     const addedChips = currentChips.filter((chip) => !session.baselineChips.has(chip));
+    if (addedChips.length <= session.expectedCount) {
+      for (const chip of addedChips) {
+        session.ownedChips.add(chip);
+      }
+    }
     readyCount = addedChips.filter((chip) => !hasPendingUploadIndicator(chip)).length;
     const composerBusy = hasPendingComposerIndicatorOutsideBaseline(
       session.composerRoot,
