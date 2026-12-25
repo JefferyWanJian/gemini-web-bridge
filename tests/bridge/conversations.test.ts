@@ -127,3 +127,55 @@ it('parses compound model and thinking_level aliases, allows new_chat switching,
     rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+it('validates new_chat_mode strictly and rejects task mode on non-new-chat routes', () => {
+  expect(parseRoute({ new_chat: true, new_chat_mode: 'chat' })).toMatchObject({ fresh: true, newChatMode: 'chat' });
+  expect(parseRoute({ new_chat: true, new_chat_mode: 'task' })).toMatchObject({ fresh: true, newChatMode: 'task' });
+  expect(parseRoute({ conversation: '0123456789abcdef', new_chat_mode: 'chat' })).toMatchObject({
+    id: '0123456789abcdef',
+    newChatMode: 'chat'
+  });
+  expect(parseRoute({ task_name: 'Muse-深度研究', new_chat_mode: 'chat' })).toMatchObject({
+    name: 'Muse-深度研究',
+    newChatMode: 'chat'
+  });
+  expect(parseRoute({ new_chat: true }).newChatMode).toBeUndefined();
+
+  for (const bad of ['tasks', 'TASK', 'CHAT', '任务', '对话', '', null, 1, true]) {
+    let err: any;
+    try {
+      parseRoute({ new_chat: true, new_chat_mode: bad });
+    } catch (e) {
+      err = e;
+    }
+    expect(err?.code).toBe('INVALID_NEW_CHAT_MODE');
+    expect(err?.statusCode).toBe(400);
+  }
+
+  for (const nonFresh of [
+    { conversation: '0123456789abcdef', new_chat_mode: 'task' },
+    { conversation: '0123456789abcdef', new_chat: true, new_chat_mode: 'task' },
+    { task_name: 'Muse-深度研究', new_chat_mode: 'task' },
+    { task_name: 'Muse 通用', new_chat_mode: 'task' },
+    { new_chat_mode: 'task' },
+    { new_chat: false, new_chat_mode: 'task' }
+  ]) {
+    let err: any;
+    try {
+      parseRoute(nonFresh);
+    } catch (e) {
+      err = e;
+    }
+    expect(err?.code).toBe('TASK_MODE_REQUIRES_NEW_CHAT');
+    expect(err?.statusCode).toBe(422);
+  }
+
+  let pinnedErr: any;
+  try {
+    parseRoute({ new_chat: true, new_chat_mode: 'task' }, 'Muse-X选题参谋');
+  } catch (e) {
+    pinnedErr = e;
+  }
+  expect(pinnedErr?.code).toBe('TASK_MODE_REQUIRES_NEW_CHAT');
+  expect(pinnedErr?.statusCode).toBe(422);
+});

@@ -1,5 +1,5 @@
 import type { AttachmentPayload, UploadTransferPayload } from './attachments';
-import type { GeminiModelMode, GeminiThinkingLevel } from './conversation';
+import type { GeminiModelMode, GeminiNewChatMode, GeminiThinkingLevel } from './conversation';
 import {
   AttachmentStatus,
   BridgeErrorCode,
@@ -20,6 +20,8 @@ export type DaemonToExtensionMessage =
       targetId: string | null;
       switchModel?: GeminiModelMode;
       thinkingLevel?: GeminiThinkingLevel;
+      thinkingLevelExplicit?: boolean;
+      newChatMode?: GeminiNewChatMode;
       newChat: boolean;
       accountIndex?: number | null;
       preferPopup?: boolean;
@@ -54,6 +56,7 @@ export type ExtensionToDaemonMessage =
       fixedConversations: true;
       fixedModelSwitch: true;
       fixedNewChatModelSwitch?: boolean;
+      fixedNewChatTaskMode?: boolean;
       supportsFileUpload?: boolean;
       orphanDraftAutoClear?: boolean;
       extensionVersion: string;

@@ -19,6 +19,7 @@ const ENV_KEYS = [
   'GEMINI_BRIDGE_PUBLIC_BASE_URL',
   'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL',
   'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL',
+  'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE',
   'GEMINI_BRIDGE_FILES_DIR'
 ] as const;
 
@@ -379,5 +380,60 @@ describe('persistent non-sensitive bridge config', () => {
     expect(configMod.loadBridgeConfig({ configDir: dir })).toEqual({});
     expect(configMod.resolveDefaultNewChatModel({ configDir: dir })).toBe('helium');
     expect(configMod.resolveDefaultNewChatThinkingLevel({ configDir: dir })).toBe('high');
+  });
+
+  it('supports defaultNewChatMode default, allowlist, precedence, and invalid value handling', () => {
+    const dir = makeTempDir();
+    expect(configMod.resolveDefaultNewChatMode({ configDir: dir })).toBe('chat');
+    expect(configMod.resolveDefaultNewChatSettings({ configDir: dir })).toMatchObject({
+      mode: 'chat',
+      modeSource: 'default'
+    });
+
+    const saved = configMod.saveBridgeConfig(
+      {
+        publicBaseUrl: `${PUBLIC_BASE_URL}/`,
+        defaultNewChatMode: 'TASK',
+        defaultNewChatModel: 'helium'
+      },
+      { configDir: dir }
+    );
+    expect(saved).toEqual({
+      publicBaseUrl: PUBLIC_BASE_URL,
+      defaultNewChatModel: 'helium',
+      defaultNewChatMode: 'task'
+    });
+    expect(configMod.resolveDefaultNewChatMode({ configDir: dir })).toBe('task');
+    expect(configMod.resolveDefaultNewChatSettings({ configDir: dir })).toMatchObject({
+      mode: 'task',
+      modeSource: 'config'
+    });
+
+    // env overrides config.json
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE = 'chat';
+    expect(configMod.resolveDefaultNewChatMode({ configDir: dir })).toBe('chat');
+    expect(configMod.resolveDefaultNewChatSettings({ configDir: dir })).toMatchObject({
+      mode: 'chat',
+      modeSource: 'env'
+    });
+
+    // option overrides env
+    expect(configMod.resolveDefaultNewChatMode({ configDir: dir, defaultNewChatMode: 'task' })).toBe('task');
+    expect(configMod.resolveDefaultNewChatSettings({ configDir: dir, defaultNewChatMode: 'task' })).toMatchObject({
+      mode: 'task',
+      modeSource: 'option'
+    });
+
+    // Invalid env values are ignored and fall back to config.json
+    process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE = 'tasks';
+    expect(configMod.resolveDefaultNewChatMode({ configDir: dir })).toBe('task');
+    delete process.env.GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE;
+
+    // Invalid config values are ignored and fall back to default "chat"
+    for (const bad of ['tasks', '', null, 123, true]) {
+      writeFileSync(join(dir, 'config.json'), JSON.stringify({ defaultNewChatMode: bad }));
+      expect(configMod.loadBridgeConfig({ configDir: dir })).toEqual({});
+      expect(configMod.resolveDefaultNewChatMode({ configDir: dir })).toBe('chat');
+    }
   });
 });

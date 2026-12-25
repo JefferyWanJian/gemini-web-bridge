@@ -8,10 +8,12 @@ import { dirname, join } from 'node:path';
  *   - `publicBaseUrl`: reachable base URL for attachment downloads
  *   - `defaultNewChatModel`: "helium" | "neon" | null (null disables default)
  *   - `defaultNewChatThinkingLevel`: "low" | "medium" | "high" | null (null disables default)
+ *   - `defaultNewChatMode`: "chat" | "task" (default "chat")
  *   - `autoClearOrphanDraftOnDedicatedProfile`: boolean (default false)
  */
 export const DEFAULT_NEW_CHAT_MODEL = 'helium';
 export const DEFAULT_NEW_CHAT_THINKING_LEVEL = 'high';
+export const DEFAULT_NEW_CHAT_MODE = 'chat';
 export const DEFAULT_AUTO_CLEAR_ORPHAN_DRAFT = false;
 export function getBridgeConfigDir(options = {}) {
   return (
@@ -70,6 +72,14 @@ export function normalizeDefaultNewChatThinkingLevel(raw) {
   return { set: false, value: null };
 }
 
+export function normalizeDefaultNewChatMode(raw) {
+  if (typeof raw !== 'string') return { set: false, value: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'chat') return { set: true, value: 'chat' };
+  if (trimmed === 'task') return { set: true, value: 'task' };
+  return { set: false, value: null };
+}
+
 export function normalizeAutoClearOrphanDraft(raw) {
   if (raw === undefined) return { set: false, value: false };
   if (typeof raw === 'boolean') return { set: true, value: raw };
@@ -101,6 +111,10 @@ export function loadBridgeConfig(options = {}) {
       const levelNorm = normalizeDefaultNewChatThinkingLevel(parsed.defaultNewChatThinkingLevel);
       if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
     }
+    if (Object.hasOwn(parsed, 'defaultNewChatMode')) {
+      const modeNorm = normalizeDefaultNewChatMode(parsed.defaultNewChatMode);
+      if (modeNorm.set) config.defaultNewChatMode = modeNorm.value;
+    }
     if (Object.hasOwn(parsed, 'autoClearOrphanDraftOnDedicatedProfile')) {
       const autoClearNorm = normalizeAutoClearOrphanDraft(parsed.autoClearOrphanDraftOnDedicatedProfile);
       if (autoClearNorm.set) config.autoClearOrphanDraftOnDedicatedProfile = autoClearNorm.value;
@@ -123,6 +137,10 @@ export function saveBridgeConfig(updates = {}, options = {}) {
   if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'defaultNewChatThinkingLevel')) {
     const levelNorm = normalizeDefaultNewChatThinkingLevel(updates.defaultNewChatThinkingLevel);
     if (levelNorm.set) config.defaultNewChatThinkingLevel = levelNorm.value;
+  }
+  if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'defaultNewChatMode')) {
+    const modeNorm = normalizeDefaultNewChatMode(updates.defaultNewChatMode);
+    if (modeNorm.set) config.defaultNewChatMode = modeNorm.value;
   }
   if (updates && typeof updates === 'object' && Object.hasOwn(updates, 'autoClearOrphanDraftOnDedicatedProfile')) {
     const autoClearNorm = normalizeAutoClearOrphanDraft(updates.autoClearOrphanDraftOnDedicatedProfile);
@@ -189,11 +207,22 @@ export function resolveDefaultNewChatSettings(options = {}) {
     normalizeDefaultNewChatThinkingLevel,
     DEFAULT_NEW_CHAT_THINKING_LEVEL
   );
+  const modeRes = resolveSettingWithSource(
+    Object.hasOwn(options, 'defaultNewChatMode'),
+    options.defaultNewChatMode,
+    'GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE',
+    Object.hasOwn(fileConfig, 'defaultNewChatMode'),
+    fileConfig.defaultNewChatMode,
+    normalizeDefaultNewChatMode,
+    DEFAULT_NEW_CHAT_MODE
+  );
   return {
     model: modelRes.value,
     thinkingLevel: levelRes.value,
+    mode: modeRes.value,
     modelSource: modelRes.source,
     thinkingLevelSource: levelRes.source,
+    modeSource: modeRes.source,
     hasExplicitThinkingLevel: levelRes.source !== 'default'
   };
 }
@@ -204,6 +233,10 @@ export function resolveDefaultNewChatModel(options = {}) {
 
 export function resolveDefaultNewChatThinkingLevel(options = {}) {
   return resolveDefaultNewChatSettings(options).thinkingLevel;
+}
+
+export function resolveDefaultNewChatMode(options = {}) {
+  return resolveDefaultNewChatSettings(options).mode;
 }
 
 /**

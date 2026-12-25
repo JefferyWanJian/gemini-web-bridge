@@ -41,6 +41,14 @@ Muse 是否透传自定义字段须在实际连接器确认。三个固定任务
 
 `model` 接受 `氦`/`Helium`、`Neon` 以及复合别名（如 `"helium high"`、`"helium-high"`、`"氦高"`、`"氦 高"`、`"neon high"`），也可同时传可选顶层字段 `thinking_level`（`low`/`低`、`medium`/`中`、`high`/`高`）。已绑定对话与显式 `new_chat: true` 均支持切换并复核网页标签；未绑定冷启动默认对话（`muse-default.json` 尚未建立）仍返回 `MODEL_REQUIRES_CONVERSATION`，以避免创建结果未知时触发 `CONVERSATION_PENDING`。对于显式 `new_chat: true` 且调用方省略 `model` 时，若扩展声明支持 `fixedNewChatModelSwitch`，默认自动切换到 `config.json` 中的 `defaultNewChatModel` / `defaultNewChatThinkingLevel`（环境变量 `GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODEL` / `GEMINI_BRIDGE_DEFAULT_NEW_CHAT_THINKING_LEVEL` 可覆盖；均未配置时默认为 `helium` + `high`；设为 `null` 或空字符串可禁用默认切换）；旧扩展未声明该能力时会自动跳过默认切换并记录警告，显式指定则明确报错。没有可验证的菜单、唯一选项或生效标签会报 `MODEL_SWITCH_UNSUPPORTED` 或 `MODEL_SWITCH_FAILED`。普通 `gemini-web` 沿用当前模型，`gemini-web-thinking` 仅保留原超时语义。
 
+#### 新建对话模式切换（`chat` / `task`，默认 `chat`）
+
+空白新建对话（显式 `new_chat: true`）支持可选请求字段 `new_chat_mode`（严格仅接受 `"chat"` 或 `"task"`；非法值返回 HTTP `400 INVALID_NEW_CHAT_MODE`；在已有绑定对话、`conversation`、`task_name` 或未显式 `new_chat: true` 的请求上指定 `"task"` 返回 HTTP `422 TASK_MODE_REQUIRES_NEW_CHAT`）。默认模式可通过 `config.json` 的 `defaultNewChatMode` 或环境变量 `GEMINI_BRIDGE_DEFAULT_NEW_CHAT_MODE` 配置（优先级：请求参数 > 环境变量 > `config.json` > 默认 `"chat"`）。
+
+能力门控方面，升级后的扩展在 `HELLO` 中声明 `fixedNewChatTaskMode: true` 并暴露于 `/v1/bridge/status`。当有效模式为 `"task"` 且已连接扩展未声明该能力时，daemon 返回 HTTP `503 NEW_CHAT_TASK_MODE_UNSUPPORTED`（绝不静默降级为 `"chat"` 发送）；`"chat"` / 省略参数时旧扩展行为保持不变。扩展会**先**切换 `对话`/`任务` 分段按钮并复核 `aria-pressed="true"`，**再**执行模型与 `thinking_level` 切换。由于实测切换到 `任务` 模式后模式按钮会从 `氦 高` 变为 `氦`，当有效模式为 `"task"` 且 `thinking_level` 仅来自默认 `defaultNewChatThinkingLevel`（调用方未显式传 `thinking_level` 或复合模型别名）时，会自动跳过/放宽 `thinking_level` 步骤并仅核对基础模型（如 `氦`）；若调用方显式指定 `thinking_level` 且子菜单缺失对应选项，则明确报错 `MODEL_SWITCH_UNSUPPORTED` / `MODEL_SWITCH_FAILED`。若空白 `/app` 页面缺少切换控件，显式 `"task"` 会报 `NEW_CHAT_MODE_UNSUPPORTED`（阻止发送），而 `"chat"` 保持兼容不报错。
+
+> **实测边界说明：** 目前仅 `/app` 新建对话页的 `对话` / `任务` 入口切换控件已完成实机 DOM 验证。进入 `任务` 模式后的**多步执行完成态、确认/审批卡片、输出提取及模型子菜单 `thinking_level` 选项均尚未完成实机验证**；在通过一次受控实机验收测试前，请保持默认 `"chat"`。
+
 首次通用请求在串行派发时独占创建 `muse-default.json`。页面出现实际 ID 和对应用户消息后即原子替换为 `{"id":"<真实 ID>","accountIndex":0}`，无需等待附件。崩溃或超时导致创建结果未知时，保留 pending 并返回 `CONVERSATION_PENDING`。暂停派发并确认无在途任务，在网页核对账号、首条消息和真实 URL 后手动写入上述绑定。仅在确认完全未创建时才移走 pending 文件重试。配置损坏时先备份修复，勿直接删除绑定。
 
 `INVALID_CONVERSATION` 表示目标格式非法。`CONVERSATION_NOT_FOUND`、`CONVERSATION_NAVIGATION_FAILED` 或 `TAB_NAVIGATED` 表示无法确认页面、历史、输入框或导航状态。已有草稿会阻止发送。`CONVERSATION_MISMATCH` 表示返回 ID 异常。先检查登录账号和对话访问权限。扩展不会自动重投执行命令。客户端应关闭自动重试，失败后先核对网页是否已提交，独立 HTTP 请求不做内容去重。

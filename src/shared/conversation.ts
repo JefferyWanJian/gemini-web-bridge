@@ -1,10 +1,13 @@
 export type GeminiModelMode = 'helium' | 'neon';
 export type GeminiThinkingLevel = 'low' | 'medium' | 'high';
+export type GeminiNewChatMode = 'chat' | 'task';
 
 export interface GeminiRoute {
   id: string | null;
   switchModel?: GeminiModelMode;
   thinkingLevel?: GeminiThinkingLevel;
+  thinkingLevelExplicit?: boolean;
+  newChatMode?: GeminiNewChatMode;
   accountIndex: number;
   preferPopup?: boolean;
 }

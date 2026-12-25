@@ -86,6 +86,7 @@ const PRE_SUBMIT_ERROR_CODES = new Set([
   'INVALID_ACCOUNT',
   'INVALID_CONVERSATION',
   'INVALID_TASK_NAME',
+  'INVALID_NEW_CHAT_MODE',
   'INVALID_UPLOAD_FILE',
   'SECRET_DETECTED',
   'CIRCUIT_OPEN',
@@ -96,6 +97,10 @@ const PRE_SUBMIT_ERROR_CODES = new Set([
   'CONVERSATION_PENDING',
   'CONVERSATION_CONFIG_ERROR',
   'CONVERSATION_PROTOCOL_REQUIRED',
+  'TASK_MODE_REQUIRES_NEW_CHAT',
+  'NEW_CHAT_TASK_MODE_UNSUPPORTED',
+  'NEW_CHAT_MODE_UNSUPPORTED',
+  'NEW_CHAT_MODE_SWITCH_FAILED',
   'MODEL_REQUIRES_CONVERSATION',
   'MODEL_SWITCH_UNSUPPORTED',
   'MODEL_SWITCH_FAILED',
@@ -190,6 +195,11 @@ export const TASK_ERROR_STATUS_MAP = Object.freeze({
   SECRET_DETECTED: 400,
   MODEL_SWITCH_UNSUPPORTED: 422,
   MODEL_SWITCH_FAILED: 502,
+  INVALID_NEW_CHAT_MODE: 400,
+  TASK_MODE_REQUIRES_NEW_CHAT: 422,
+  NEW_CHAT_TASK_MODE_UNSUPPORTED: 503,
+  NEW_CHAT_MODE_UNSUPPORTED: 422,
+  NEW_CHAT_MODE_SWITCH_FAILED: 502,
   PAGE_BUSY: 409,
   BRIDGE_BUSY: 503,
   DRAFT_PRESENT: 409,
@@ -551,6 +561,7 @@ export function createBridgeDaemon(options = {}) {
   let routingReady = false;
   let supportsModelSwitch = false;
   let supportsNewChatModelSwitch = false;
+  let supportsNewChatTaskMode = false;
   let supportsFileUpload = false;
   let supportsOrphanDraftAutoClear = false;
   const syncUnknownScopes = new Set();
@@ -1432,6 +1443,7 @@ export function createBridgeDaemon(options = {}) {
     socketCloseReasons.delete(ws);
     extensionWs = null;
     extensionStale = false;
+    supportsNewChatTaskMode = false;
     supportsOrphanDraftAutoClear = false;
     const info =
       override ||
@@ -1548,6 +1560,24 @@ export function createBridgeDaemon(options = {}) {
     return false;
   }
 
+  function resolveEffectiveNewChatMode(route, defaults = null) {
+    if (route?.fresh !== true) return 'chat';
+    if (route.newChatMode === 'chat' || route.newChatMode === 'task') return route.newChatMode;
+    const resolved = defaults ?? resolveDefaultNewChatSettings(configResolveOptions);
+    return resolved.mode === 'task' ? 'task' : 'chat';
+  }
+
+  function assertNewChatTaskModeSupported(route) {
+    const effectiveMode = resolveEffectiveNewChatMode(route);
+    if (effectiveMode === 'task' && !supportsNewChatTaskMode) {
+      throw Object.assign(
+        new Error('Connected Chrome extension does not declare fixedNewChatTaskMode: true'),
+        { code: 'NEW_CHAT_TASK_MODE_UNSUPPORTED', statusCode: 503 }
+      );
+    }
+    return effectiveMode;
+  }
+
   function dispatchNextNow() {
     if (activeRequest || pendingQueue.length === 0) return;
     if (getExtensionAvailabilityError()) {
@@ -1576,6 +1606,7 @@ export function createBridgeDaemon(options = {}) {
           code: 'MODEL_SWITCH_UNSUPPORTED', statusCode: 422
         });
       }
+      assertNewChatTaskModeSupported(next.route);
       if (next.fileIds?.length > 0 && !supportsFileUpload) {
         throw makeUploadError(
           501,
@@ -1588,12 +1619,15 @@ export function createBridgeDaemon(options = {}) {
       finishActiveRequest({ ok: false, error });
       return;
     }
+    const defaults = next.route.fresh === true ? resolveDefaultNewChatSettings(configResolveOptions) : null;
+    const effectiveNewChatMode = resolveEffectiveNewChatMode(next.route, defaults);
+    const callerThinkingExplicit = next.route.thinkingLevel !== undefined;
     let effectiveSwitchModel = next.route.switchModel;
     let effectiveThinkingLevel = next.route.thinkingLevel;
-    if (next.route.fresh === true && !next.modelExplicit) {
-      const defaults = resolveDefaultNewChatSettings(configResolveOptions);
+    if (next.route.fresh === true && !next.modelExplicit && defaults) {
       const defaultModel = effectiveSwitchModel === undefined ? defaults.model : null;
       const shouldApplyDefaultThinking =
+        effectiveNewChatMode !== 'task' &&
         effectiveThinkingLevel === undefined &&
         (defaults.model !== null || defaults.hasExplicitThinkingLevel);
       const defaultThinkingLevel = shouldApplyDefaultThinking ? defaults.thinkingLevel : null;
@@ -1741,7 +1775,12 @@ export function createBridgeDaemon(options = {}) {
       newChat: !next.binding.id,
       targetId: next.binding.id,
       switchModel: effectiveSwitchModel,
-      ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
+      ...(effectiveThinkingLevel
+        ? { thinkingLevel: effectiveThinkingLevel, thinkingLevelExplicit: callerThinkingExplicit }
+        : {}),
+      ...(next.route.fresh === true && supportsNewChatTaskMode
+        ? { newChatMode: effectiveNewChatMode }
+        : {}),
       accountIndex: next.binding.accountIndex,
       preferPopup: next.preferPopup ?? true,
       ...(supportsOrphanDraftAutoClear && autoClearEnabled
@@ -1913,6 +1952,7 @@ export function createBridgeDaemon(options = {}) {
         routingReady = msg.fixedConversations === true;
         supportsModelSwitch = msg.fixedModelSwitch === true;
         supportsNewChatModelSwitch = msg.fixedNewChatModelSwitch === true;
+        supportsNewChatTaskMode = msg.fixedNewChatTaskMode === true;
         supportsFileUpload = msg.supportsFileUpload === true;
         supportsOrphanDraftAutoClear = msg.orphanDraftAutoClear === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
@@ -2288,6 +2328,7 @@ export function createBridgeDaemon(options = {}) {
       fixedConversations: routingReady && isExtensionHealthy(),
       fixedModelSwitch: supportsModelSwitch && isExtensionHealthy(),
       fixedNewChatModelSwitch: supportsNewChatModelSwitch && isExtensionHealthy(),
+      fixedNewChatTaskMode: supportsNewChatTaskMode && isExtensionHealthy(),
       supportsFileUpload: supportsFileUpload && isExtensionHealthy(),
       orphanDraftAutoClear: supportsOrphanDraftAutoClear && isExtensionHealthy(),
       extensionLastSeenAgeMs:
@@ -2451,6 +2492,7 @@ export function createBridgeDaemon(options = {}) {
         extensionHealthy: isExtensionHealthy(now),
         extensionStale: isExtensionTransportOpen() && !isExtensionHealthy(now),
         extensionVersion,
+        fixedNewChatTaskMode: supportsNewChatTaskMode && isExtensionHealthy(now),
         extensionLastError: extensionLastError?.code ?? null,
         activeAttention: eventBus.getActiveAttention(),
         circuitBreaker: circuitBreaker.getStatus(),
@@ -2731,6 +2773,8 @@ export function createBridgeDaemon(options = {}) {
             error: message
           });
         }
+
+        assertNewChatTaskModeSupported(route);
 
         const breakerDecision = enforceCircuitBreaker({
           source: channel,
@@ -3015,6 +3059,7 @@ export function createBridgeDaemon(options = {}) {
             }
           });
         }
+        assertNewChatTaskModeSupported(route);
         const breakerDecision = enforceCircuitBreaker({
           source: channel,
           channel,
@@ -3166,6 +3211,8 @@ export function createBridgeDaemon(options = {}) {
           });
         }
 
+        assertNewChatTaskModeSupported(route);
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -3312,6 +3359,7 @@ export function createBridgeDaemon(options = {}) {
     routingReady = false;
     supportsModelSwitch = false;
     supportsNewChatModelSwitch = false;
+    supportsNewChatTaskMode = false;
     supportsFileUpload = false;
     supportsOrphanDraftAutoClear = false;
     extensionWs = ws;

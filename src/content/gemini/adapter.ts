@@ -30,7 +30,7 @@ import {
   resolveAssistantResponseRoot
 } from './attachments';
 import { detectAuthAndErrorState, detectErrorBannerText, extractCleanMarkdown } from './extractor';
-import { GeminiRoute, pageId, sanitizeUrl } from '../../shared/conversation';
+import { GeminiNewChatMode, GeminiRoute, GeminiThinkingLevel, pageId, sanitizeUrl } from '../../shared/conversation';
 import {
   classifyTextDiff,
   clearInputElement,
@@ -52,6 +52,23 @@ import {
   verifyAndBuildFiles,
   waitForUploadsReady
 } from './uploads';
+
+const NEW_CHAT_MODE_ROW_SELECTOR = '.gem-segmented-button-row-channel';
+const NEW_CHAT_MODE_DATA_VALUE: Record<GeminiNewChatMode, string> = {
+  chat: '0',
+  task: '40'
+};
+const NEW_CHAT_MODE_TEXT_RE: Record<GeminiNewChatMode, RegExp> = {
+  chat: /^(?:对话|chat)$/i,
+  task: /^(?:任务|tasks?)$/i
+};
+
+function effectiveThinkingLevelForRoute(route: GeminiRoute): GeminiThinkingLevel | undefined {
+  if (route.newChatMode === 'task' && route.thinkingLevelExplicit === false) {
+    return undefined;
+  }
+  return route.thinkingLevel;
+}
 
 export class GeminiAdapterError extends Error {
   readonly code: BridgeErrorCode;
@@ -507,11 +524,143 @@ export class GeminiAdapter {
     return { primary, thinkingLevel };
   }
 
+  private findNewChatModeButton(mode: GeminiNewChatMode): {
+    containerFound: boolean;
+    button: HTMLElement | null;
+    ambiguous: boolean;
+  } {
+    const containers = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(NEW_CHAT_MODE_ROW_SELECTOR)
+    ).filter(isElementVisible);
+    if (containers.length === 0) {
+      return { containerFound: false, button: null, ambiguous: false };
+    }
+    if (containers.length > 1) {
+      return { containerFound: true, button: null, ambiguous: true };
+    }
+    const container = containers[0]!;
+    const dataValue = NEW_CHAT_MODE_DATA_VALUE[mode];
+    const byValue = Array.from(
+      container.querySelectorAll<HTMLElement>(`gem-segmented-button[data-value="${dataValue}"] button`)
+    ).filter(isElementVisible);
+    if (byValue.length === 1) {
+      return { containerFound: true, button: byValue[0]!, ambiguous: false };
+    }
+    if (byValue.length > 1) {
+      return { containerFound: true, button: null, ambiguous: true };
+    }
+    const pattern = NEW_CHAT_MODE_TEXT_RE[mode];
+    const byText = Array.from(
+      container.querySelectorAll<HTMLElement>('gem-segmented-button button, button')
+    ).filter(btn => isElementVisible(btn) && pattern.test(this.readCleanElementText(btn)));
+    if (byText.length === 1) {
+      return { containerFound: true, button: byText[0]!, ambiguous: false };
+    }
+    if (byText.length > 1) {
+      return { containerFound: true, button: null, ambiguous: true };
+    }
+    return { containerFound: true, button: null, ambiguous: false };
+  }
+
+  private async selectNewChatMode(
+    route: GeminiRoute,
+    mode: GeminiNewChatMode,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (mode === 'task' && route.id !== null) {
+      throw new GeminiAdapterError(
+        'TASK_MODE_REQUIRES_NEW_CHAT',
+        '任务模式仅支持空白新建对话页面',
+        this.inspectRouteState(route, 'new_chat_mode').diagnostics,
+        'pre_submit'
+      );
+    }
+    const verify = () => {
+      if (signal.aborted) throw new GeminiAdapterError('CANCELLED', '任务已取消');
+      const urlMatched = pageId(this.getUrl(), route.accountIndex) === route.id;
+      const stopVisible = this.isStopButtonVisible();
+      const assistantCount = this.getAssistantMessages().length;
+      const userQueryCount = this.doc.querySelectorAll('user-query').length;
+      if (!urlMatched || stopVisible || assistantCount > 0 || userQueryCount > 0) {
+        const snap = this.inspectRouteState(route, 'new_chat_mode');
+        const reason = !urlMatched
+          ? 'url_changed'
+          : stopVisible
+            ? 'stop_button_visible'
+            : userQueryCount > 0
+              ? 'unexpected_user_query'
+              : 'unexpected_history_on_new_chat';
+        throw new GeminiAdapterError(
+          'CONVERSATION_NAVIGATION_FAILED',
+          '切换对话/任务模式时页面发生变化',
+          { ...snap.diagnostics, reason },
+          'pre_submit'
+        );
+      }
+    };
+    const unsupported = (reason: string) =>
+      new GeminiAdapterError(
+        'NEW_CHAT_MODE_UNSUPPORTED',
+        '无法唯一确认对话/任务模式切换按钮',
+        {
+          ...this.inspectRouteState(route, 'new_chat_mode').diagnostics,
+          reason
+        },
+        'pre_submit'
+      );
+
+    verify();
+    const initial = this.findNewChatModeButton(mode);
+    if (!initial.containerFound) {
+      if (mode === 'chat') return;
+      throw unsupported('new_chat_mode_toggle_missing');
+    }
+    if (initial.ambiguous) {
+      throw unsupported('new_chat_mode_toggle_ambiguous');
+    }
+    if (!initial.button) {
+      if (mode === 'chat') return;
+      throw unsupported('new_chat_mode_button_missing');
+    }
+    if (initial.button.getAttribute('aria-pressed') === 'true') {
+      return;
+    }
+    if (!isButtonEnabled(initial.button)) {
+      throw unsupported('new_chat_mode_button_disabled');
+    }
+
+    reliableClick(initial.button);
+    const otherMode: GeminiNewChatMode = mode === 'task' ? 'chat' : 'task';
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await sleep(100, signal);
+      verify();
+      const target = this.findNewChatModeButton(mode);
+      const other = this.findNewChatModeButton(otherMode);
+      if (
+        target.button?.getAttribute('aria-pressed') === 'true' &&
+        (!other.button || other.button.getAttribute('aria-pressed') !== 'true')
+      ) {
+        return;
+      }
+    }
+    throw new GeminiAdapterError(
+      'NEW_CHAT_MODE_SWITCH_FAILED',
+      '切换对话/任务模式后未能确认状态生效',
+      {
+        ...this.inspectRouteState(route, 'new_chat_mode').diagnostics,
+        reason: 'new_chat_mode_confirm_timeout'
+      },
+      'pre_submit'
+    );
+  }
+
   private matchesRouteModel(button: HTMLElement | undefined, route: GeminiRoute): boolean {
     if (!button) return false;
     const state = this.parseModelButtonState(button);
+    const targetLevel = effectiveThinkingLevelForRoute(route);
     if (route.switchModel && state.primary !== route.switchModel) return false;
-    if (route.thinkingLevel && state.thinkingLevel !== route.thinkingLevel) return false;
+    if (targetLevel && state.thinkingLevel !== targetLevel) return false;
     return true;
   }
 
@@ -1064,7 +1213,7 @@ export class GeminiAdapter {
 
   private async selectModel(route: GeminiRoute, signal: AbortSignal): Promise<void> {
     const targetModel = route.switchModel;
-    const targetLevel = route.thinkingLevel;
+    const targetLevel = effectiveThinkingLevelForRoute(route);
     if (!targetModel && !targetLevel) return;
     const unsupported = (reason: string, extra?: Record<string, unknown>) =>
       new GeminiAdapterError('MODEL_SWITCH_UNSUPPORTED', '无法唯一确认模型菜单或目标选项', {
@@ -1486,13 +1635,21 @@ export class GeminiAdapter {
       }
     }
 
-    if (route?.switchModel || route?.thinkingLevel) {
+    const wantsNewChatMode = Boolean(route && !route.id && route.newChatMode);
+    const wantsModelSwitch = Boolean(route && (route.switchModel || effectiveThinkingLevelForRoute(route)));
+    if (route && (wantsNewChatMode || wantsModelSwitch)) {
       const input = readyInput('pre_model_switch');
       if (!input) {
         throw this.createRouteReadinessError(route, 'pre_model_switch', undefined, prompt);
       }
       await this.ensureNoBlockingDraft(route, input, prompt, opts, 'pre_model_switch');
-      await this.selectModel(route, opts.signal);
+      // Switch chat/task mode FIRST, then run model + thinking_level switching.
+      if (wantsNewChatMode && route.newChatMode) {
+        await this.selectNewChatMode(route, route.newChatMode, opts.signal);
+      }
+      if (wantsModelSwitch) {
+        await this.selectModel(route, opts.signal);
+      }
     }
     const modelLabel = this.detectModelLabel();
     opts.onModelDetected?.(modelLabel);
@@ -1773,7 +1930,7 @@ export class GeminiAdapter {
         lease.editor = liveReady;
         lease.writtenTextSnapshot = repText;
         lease.writtenNormalized = normalizeComparableText(repText);
-        if ((route.switchModel || route.thinkingLevel) && !this.matchesRouteModel(this.modelButton(), route)) {
+        if ((route.switchModel || effectiveThinkingLevelForRoute(route)) && !this.matchesRouteModel(this.modelButton(), route)) {
           return { repaired: false, reason: 'model_changed_before_submit', liveEditor: liveReady };
         }
         const btn = getSendBtn();
@@ -1799,7 +1956,7 @@ export class GeminiAdapter {
         lease.editor = liveReady;
         lease.writtenTextSnapshot = null;
         lease.writtenNormalized = null;
-        if ((route.switchModel || route.thinkingLevel) && !this.matchesRouteModel(this.modelButton(), route)) {
+        if ((route.switchModel || effectiveThinkingLevelForRoute(route)) && !this.matchesRouteModel(this.modelButton(), route)) {
           return { repaired: false, reason: 'model_changed_before_submit', liveEditor: liveReady };
         }
         const reinject = await runGuardedInject(lease.editor);
@@ -2054,7 +2211,37 @@ export class GeminiAdapter {
           );
         }
       }
-      if ((route?.switchModel || route?.thinkingLevel) && !this.matchesRouteModel(this.modelButton(), route)) {
+      if (route && !route.id && route.newChatMode === 'task') {
+        const modeHit = this.findNewChatModeButton('task');
+        if (
+          !modeHit.containerFound ||
+          modeHit.ambiguous ||
+          !modeHit.button ||
+          modeHit.button.getAttribute('aria-pressed') !== 'true'
+        ) {
+          const snap = this.inspectRouteState(route, 'pre_submit', prompt);
+          const live = resolveLiveEditorInSameShell();
+          const rawDraft = live ? readInputText(live) : null;
+          const draftCleared = cleanupUnsubmitted();
+          throw new GeminiAdapterError(
+            'NEW_CHAT_MODE_SWITCH_FAILED',
+            '发送前任务模式已变化或不可确认',
+            {
+              ...snap.diagnostics,
+              ...this.buildTextDiagnostics(prompt, rawDraft, {
+                injectReturnedOk: true,
+                injectMethod: injectResult.method,
+                sendButtonFound: Boolean(sendBtn),
+                sendButtonDisabled: sendBtn ? !isButtonEnabled(sendBtn) : null,
+                draftCleared
+              }),
+              reason: 'new_chat_mode_changed_before_submit'
+            },
+            'pre_submit'
+          );
+        }
+      }
+      if (route && (route.switchModel || effectiveThinkingLevelForRoute(route)) && !this.matchesRouteModel(this.modelButton(), route)) {
         const snap = this.inspectRouteState(route, 'pre_submit', prompt);
         const live = resolveLiveEditorInSameShell();
         const rawDraft = live ? readInputText(live) : null;

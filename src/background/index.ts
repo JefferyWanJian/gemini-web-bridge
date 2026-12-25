@@ -45,6 +45,8 @@ const localBridge = new LocalBridgeClient({
         id: req.targetId,
         switchModel: req.switchModel,
         ...(req.thinkingLevel !== undefined ? { thinkingLevel: req.thinkingLevel } : {}),
+        ...(req.thinkingLevelExplicit !== undefined ? { thinkingLevelExplicit: req.thinkingLevelExplicit } : {}),
+        ...(req.newChatMode !== undefined ? { newChatMode: req.newChatMode } : {}),
         accountIndex: req.accountIndex ?? 0,
         preferPopup: req.preferPopup
       },

@@ -6,7 +6,7 @@ import {
   sanitizeLocalBridgeWsUrl
 } from '../shared/local-bridge-protocol';
 import type { AttachmentPayload, UploadTransferPayload } from '../shared/attachments';
-import type { GeminiModelMode, GeminiThinkingLevel } from '../shared/conversation';
+import type { GeminiModelMode, GeminiNewChatMode, GeminiThinkingLevel } from '../shared/conversation';
 import {
   AttachmentStatus,
   BridgeErrorCode,
@@ -28,6 +28,8 @@ export interface LocalBridgeHandlers {
     targetId: string | null;
     switchModel?: GeminiModelMode;
     thinkingLevel?: GeminiThinkingLevel;
+    thinkingLevelExplicit?: boolean;
+    newChatMode?: GeminiNewChatMode;
     newChat: boolean;
     accountIndex?: number | null;
     preferPopup?: boolean;
@@ -247,6 +249,7 @@ export class LocalBridgeClient {
           fixedConversations: true,
           fixedModelSwitch: true,
           fixedNewChatModelSwitch: true,
+          fixedNewChatTaskMode: true,
           supportsFileUpload: true,
           orphanDraftAutoClear: true,
           extensionVersion: version
@@ -416,6 +419,8 @@ export class LocalBridgeClient {
             targetId: msg.targetId,
             switchModel: msg.switchModel,
             ...(msg.thinkingLevel !== undefined ? { thinkingLevel: msg.thinkingLevel } : {}),
+            ...(msg.thinkingLevelExplicit !== undefined ? { thinkingLevelExplicit: msg.thinkingLevelExplicit } : {}),
+            ...(msg.newChatMode !== undefined ? { newChatMode: msg.newChatMode } : {}),
             newChat: msg.newChat,
             accountIndex: msg.accountIndex,
             preferPopup: msg.preferPopup,

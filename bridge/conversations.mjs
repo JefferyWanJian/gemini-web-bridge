@@ -86,17 +86,32 @@ export function parseRoute(body, pinnedName) {
   if (parsedModel.thinkingLevel && explicitThinking && parsedModel.thinkingLevel !== explicitThinking) {
     fail('MODEL_SWITCH_UNSUPPORTED', 422);
   }
+  const rawNewChatMode = body.new_chat_mode;
+  let newChatMode;
+  if (rawNewChatMode !== undefined) {
+    if (rawNewChatMode !== 'chat' && rawNewChatMode !== 'task') {
+      fail('INVALID_NEW_CHAT_MODE', 400);
+    }
+    newChatMode = rawNewChatMode;
+  }
   const thinkingLevel = explicitThinking ?? parsedModel.thinkingLevel;
   const modelFields = {
     switchModel,
-    ...(thinkingLevel ? { thinkingLevel } : {})
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(newChatMode ? { newChatMode } : {})
   };
-  if (body.conversation !== undefined) return { ...target(body.conversation, account), ...modelFields };
+  if (body.conversation !== undefined) {
+    if (newChatMode === 'task') fail('TASK_MODE_REQUIRES_NEW_CHAT', 422);
+    return { ...target(body.conversation, account), ...modelFields };
+  }
   if (name !== undefined) {
     if (typeof name !== 'string' || !name.trim()) fail('INVALID_TASK_NAME');
+    if (newChatMode === 'task') fail('TASK_MODE_REQUIRES_NEW_CHAT', 422);
     return { name, account, ...modelFields };
   }
-  return { fresh: body.new_chat === true, account, ...modelFields };
+  const fresh = body.new_chat === true;
+  if (newChatMode === 'task' && !fresh) fail('TASK_MODE_REQUIRES_NEW_CHAT', 422);
+  return { fresh, account, ...modelFields };
 }
 
 // Resolve only at dispatch, after the previous request had a chance to bind.
@@ -114,6 +129,7 @@ export function conversationStore(options) {
     }
   }
   function resolve(route, owner) {
+    if (route.newChatMode === 'task' && !route.fresh) fail('TASK_MODE_REQUIRES_NEW_CHAT', 422);
     if (route.id) return route;
     if (route.fresh) return { id: null, accountIndex: route.account ?? 0 };
     if (route.name && route.name !== 'Muse 通用') {

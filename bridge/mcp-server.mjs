@@ -49,6 +49,12 @@ const TOOLS = [
           type: 'boolean',
           description: 'Explicit true isolates an untargeted request. Omit for Muse 通用.'
         },
+        new_chat_mode: {
+          type: 'string',
+          enum: ['chat', 'task'],
+          description:
+            'Optional new-chat mode: "chat" (default) or "task". Applies only to blank new chats (new_chat: true).'
+        },
         timeout_ms: {
           type: 'number',
           description: 'Maximum wait time in milliseconds (default: 120000; video requests default to 300000; max: 600000).',
@@ -95,6 +101,12 @@ const TOOLS = [
           description: 'Optional thinking level: low/低, medium/中, or high/高.'
         },
         new_chat: { type: 'boolean', description: 'Explicit true isolates an untargeted request.' },
+        new_chat_mode: {
+          type: 'string',
+          enum: ['chat', 'task'],
+          description:
+            'Optional new-chat mode: "chat" (default) or "task". Applies only to blank new chats (new_chat: true).'
+        },
         account: { type: 'number', description: 'Optional Gemini account index.' },
         timeout_ms: { type: 'number', description: 'Maximum wait time in milliseconds.' },
         upload_ids: {
@@ -303,6 +315,7 @@ export function createMcpHandler(config, options = {}) {
           body: JSON.stringify({
             prompt,
             new_chat: args.new_chat,
+            ...(args.new_chat_mode !== undefined ? { new_chat_mode: args.new_chat_mode } : {}),
             conversation: args.conversation,
             task_name: args.task_name,
             model: args.model,
@@ -396,6 +409,7 @@ export function createMcpHandler(config, options = {}) {
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {}),
         ...(args.new_chat !== undefined ? { new_chat: args.new_chat } : {}),
+        ...(args.new_chat_mode !== undefined ? { new_chat_mode: args.new_chat_mode } : {}),
         ...(args.account !== undefined ? { account: args.account } : {}),
         ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
         ...(args.upload_ids !== undefined ? { upload_ids: args.upload_ids } : {}),

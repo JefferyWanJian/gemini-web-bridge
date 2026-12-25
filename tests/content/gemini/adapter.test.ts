@@ -2337,3 +2337,455 @@ describe('inject synchronization, Quill normalization, cleanup & safe diagnostic
     expect(onAttachmentError).not.toHaveBeenCalled();
   });
 });
+
+describe('new-chat chat/task mode switching', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const convId = '3fa85f6457174562';
+
+  function buildNewChatModeFixture(
+    doc: Document,
+    initialMode: 'chat' | 'task',
+    initialModel = '氦',
+    initialLevel = '高',
+    opts?: {
+      withDataValue?: boolean;
+      ignoreClick?: boolean;
+      withThinkingTrigger?: boolean;
+      onEvent?: (ev: string) => void;
+      taskStripsThinkingLevel?: boolean;
+    }
+  ) {
+    const withDataValue = opts?.withDataValue !== false;
+    const taskStripsLevel = opts?.taskStripsThinkingLevel !== false;
+    const withThinkingTrigger = opts?.withThinkingTrigger !== false;
+    let currentToggleMode: 'chat' | 'task' = initialMode;
+    let currentModel = initialModel;
+    let currentLevel = initialLevel;
+
+    const inputArea = doc.querySelector('input-area-v2') ?? doc.body;
+    doc.querySelectorAll('bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const row = doc.createElement('div');
+    row.className = 'gem-segmented-button-row-channel';
+    row.setAttribute('style', `--gem-segment-count: 2; --gem-active-index: ${initialMode === 'task' ? 1 : 0};`);
+
+    const makeSegBtn = (mode: 'chat' | 'task', value: string, label: string) => {
+      const host = doc.createElement('gem-segmented-button');
+      host.className = 'gem-segmented-button gem-segmented-button-size-small';
+      if (withDataValue) host.setAttribute('data-value', value);
+      const btn = doc.createElement('button');
+      btn.className = 'mat-ripple gem-segmented-button-action';
+      const content = doc.createElement('span');
+      content.className = 'gem-segmented-button-content';
+      const span = doc.createElement('span');
+      span.className = 'gds-body-m';
+      span.textContent = label;
+      content.append(span);
+      btn.append(content);
+      host.append(btn);
+      return { host, btn };
+    };
+
+    const chatSeg = makeSegBtn('chat', '0', '对话');
+    const taskSeg = makeSegBtn('task', '40', '任务');
+    row.append(chatSeg.host, taskSeg.host);
+    inputArea.prepend(row);
+
+    const switcher = doc.createElement('bard-mode-switcher');
+    const modelBtn = doc.createElement('button');
+    modelBtn.setAttribute('data-test-id', 'bard-mode-menu-button');
+    modelBtn.setAttribute('aria-haspopup', 'menu');
+    modelBtn.setAttribute('aria-expanded', 'false');
+    switcher.append(modelBtn);
+    inputArea.append(switcher);
+
+    const renderModeButton = () => {
+      const showLevel = !(currentToggleMode === 'task' && taskStripsLevel);
+      const primarySpan = doc.createElement('span');
+      primarySpan.className = 'picker-primary-text';
+      primarySpan.textContent = currentModel;
+      modelBtn.replaceChildren(primarySpan);
+      if (showLevel) {
+        const secondarySpan = doc.createElement('span');
+        secondarySpan.className = 'picker-secondary-text';
+        secondarySpan.textContent = currentLevel;
+        modelBtn.append(doc.createTextNode(' '), secondarySpan);
+      }
+      const label = showLevel ? `${currentModel} ${currentLevel}` : currentModel;
+      modelBtn.setAttribute('aria-label', `打开模式选择器，当前模式为“${label}”`);
+    };
+
+    const renderToggle = () => {
+      row.setAttribute(
+        'style',
+        `--gem-segment-count: 2; --gem-active-index: ${currentToggleMode === 'task' ? 1 : 0};`
+      );
+      const chatActive = currentToggleMode === 'chat';
+      chatSeg.btn.setAttribute('aria-pressed', String(chatActive));
+      taskSeg.btn.setAttribute('aria-pressed', String(!chatActive));
+      chatSeg.host.classList.toggle('gem-segmented-button-selected', chatActive);
+      taskSeg.host.classList.toggle('gem-segmented-button-selected', !chatActive);
+      const editor = doc.querySelector('.ql-editor');
+      if (editor) {
+        editor.setAttribute(
+          'data-placeholder',
+          chatActive ? '输入 @ 可使用关联应用、skill 等更多功能' : '描述任务'
+        );
+      }
+      renderModeButton();
+    };
+    renderToggle();
+
+    const mainMenu = doc.createElement('gem-menu');
+    mainMenu.setAttribute('role', 'menu');
+    mainMenu.setAttribute('data-test-id', 'gem-mode-menu');
+    mainMenu.id = 'mode-menu-task-test';
+
+    const makeMenuItem = (label: string, sublabel: string) => {
+      const item = doc.createElement('gem-menu-item');
+      item.setAttribute('role', 'menuitemradio');
+      const content = doc.createElement('gem-menu-item-content');
+      const lc = doc.createElement('div');
+      lc.className = 'label-container';
+      const l = doc.createElement('span');
+      l.className = 'label';
+      l.textContent = label;
+      const s = doc.createElement('div');
+      s.className = 'sublabel';
+      s.textContent = sublabel;
+      lc.append(l, s);
+      content.append(lc);
+      item.append(content);
+      return item;
+    };
+
+    const heliumItem = makeMenuItem('日常帮助', '氦');
+    const neonItem = makeMenuItem('更深入的分析', 'Neon');
+    mainMenu.append(heliumItem, neonItem);
+
+    const thinkingTrigger = doc.createElement('gem-menu-item');
+    thinkingTrigger.setAttribute('value', 'thinking_level');
+    thinkingTrigger.setAttribute('role', 'menuitem');
+    thinkingTrigger.setAttribute('aria-haspopup', 'true');
+    thinkingTrigger.setAttribute('aria-expanded', 'false');
+    thinkingTrigger.textContent = '思考等级';
+
+    const submenu = doc.createElement('gem-menu');
+    submenu.setAttribute('role', 'menu');
+    submenu.id = 'thinking-submenu-task-test';
+    const highItem = makeMenuItem('高', '超级详尽');
+    const lowItem = makeMenuItem('低', '快速、高效');
+    submenu.append(lowItem, highItem);
+    if (withThinkingTrigger) {
+      mainMenu.append(thinkingTrigger);
+    }
+
+    const closeAll = () => {
+      submenu.remove();
+      mainMenu.remove();
+      modelBtn.setAttribute('aria-expanded', 'false');
+      thinkingTrigger.setAttribute('aria-expanded', 'false');
+    };
+
+    const toggleClicks: string[] = [];
+    const modelBtnClicks = vi.fn();
+    const modeItemClicks: string[] = [];
+    const escapeEvents = vi.fn();
+
+    doc.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Escape') {
+        escapeEvents();
+        closeAll();
+      }
+    });
+
+    chatSeg.btn.addEventListener('click', () => {
+      toggleClicks.push('chat');
+      opts?.onEvent?.('toggle:chat');
+      if (opts?.ignoreClick) return;
+      currentToggleMode = 'chat';
+      renderToggle();
+    });
+    taskSeg.btn.addEventListener('click', () => {
+      toggleClicks.push('task');
+      opts?.onEvent?.('toggle:task');
+      if (opts?.ignoreClick) return;
+      currentToggleMode = 'task';
+      renderToggle();
+    });
+    modelBtn.addEventListener('click', () => {
+      modelBtnClicks();
+      opts?.onEvent?.('model:open');
+      modelBtn.setAttribute('aria-expanded', 'true');
+      modelBtn.setAttribute('aria-controls', mainMenu.id);
+      doc.body.append(mainMenu);
+    });
+    heliumItem.addEventListener('click', () => {
+      modeItemClicks.push('氦');
+      opts?.onEvent?.('model:select:helium');
+      currentModel = '氦';
+      renderModeButton();
+      closeAll();
+    });
+    neonItem.addEventListener('click', () => {
+      modeItemClicks.push('Neon');
+      opts?.onEvent?.('model:select:neon');
+      currentModel = 'Neon';
+      renderModeButton();
+      closeAll();
+    });
+    thinkingTrigger.addEventListener('click', () => {
+      opts?.onEvent?.('thinking:open');
+      thinkingTrigger.setAttribute('aria-expanded', 'true');
+      thinkingTrigger.setAttribute('aria-controls', submenu.id);
+      mainMenu.append(submenu);
+    });
+    highItem.addEventListener('click', () => {
+      opts?.onEvent?.('thinking:high');
+      currentLevel = '高';
+      renderModeButton();
+      closeAll();
+    });
+    lowItem.addEventListener('click', () => {
+      opts?.onEvent?.('thinking:low');
+      currentLevel = '低';
+      renderModeButton();
+      closeAll();
+    });
+
+    return {
+      row,
+      chatBtn: chatSeg.btn,
+      taskBtn: taskSeg.btn,
+      modelBtn,
+      toggleClicks,
+      modelBtnClicks,
+      modeItemClicks,
+      escapeEvents
+    };
+  }
+
+  function wireSubmitReply(doc: Document, prompt: string, reply: string, setUrl: (u: string) => void) {
+    const sendClick = vi.fn(() => {
+      const uq = doc.createElement('user-query');
+      const qt = doc.createElement('div');
+      qt.className = 'query-text';
+      qt.textContent = prompt;
+      uq.append(qt);
+      const response = doc.createElement('model-response');
+      const content = doc.createElement('message-content');
+      content.textContent = reply;
+      response.append(content, doc.createElement('message-actions'));
+      doc.querySelector('infinite-scroller')!.append(uq, response);
+      setUrl(`https://gemini.google.com/app/${convId}`);
+    });
+    doc.querySelector('.send-button')!.addEventListener('click', sendClick);
+    return sendClick;
+  }
+
+  it('switches chat <-> task via aria-pressed, switches task BEFORE model selection, and relaxes default thinkingLevel', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const events: string[] = [];
+    const fx = buildNewChatModeFixture(doc, 'chat', 'Neon', '低', {
+      onEvent: (ev) => events.push(ev)
+    });
+    let currentUrl = 'https://gemini.google.com/app';
+    wireSubmitReply(doc, 'run task', 'task ok', (u) => { currentUrl = u; });
+
+    const onModelDetected = vi.fn();
+    const res = new GeminiAdapter(doc, () => currentUrl).sendAndStream('run task', {
+      route: {
+        id: null,
+        accountIndex: 0,
+        newChatMode: 'task',
+        switchModel: 'helium',
+        thinkingLevel: 'high',
+        thinkingLevelExplicit: false
+      },
+      newChat: true,
+      signal: new AbortController().signal,
+      onModelDetected,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res).toBe('task ok');
+    expect(fx.taskBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(fx.chatBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(events[0]).toBe('toggle:task');
+    expect(events.slice(1)).toEqual(['model:open', 'model:select:helium']);
+    expect(onModelDetected).toHaveBeenCalledWith('氦');
+  });
+
+  it('accepts already-selected task mode with 氦 and 0 clicks (and supports text fallback without data-value)', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildNewChatModeFixture(doc, 'chat', '氦', '高', { withDataValue: false });
+    let currentUrl = 'https://gemini.google.com/app';
+    wireSubmitReply(doc, 'fallback task', 'fallback ok', (u) => { currentUrl = u; });
+
+    const res = new GeminiAdapter(doc, () => currentUrl).sendAndStream('fallback task', {
+      route: {
+        id: null,
+        accountIndex: 0,
+        newChatMode: 'task',
+        switchModel: 'helium',
+        thinkingLevel: 'high',
+        thinkingLevelExplicit: false
+      },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res).toBe('fallback ok');
+    expect(fx.toggleClicks).toEqual(['task']);
+    expect(fx.modelBtnClicks).not.toHaveBeenCalled();
+  });
+
+  it('restores chat mode and helium+high cleanly when starting from task mode', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildNewChatModeFixture(doc, 'task', '氦', '高');
+    let currentUrl = 'https://gemini.google.com/app';
+    wireSubmitReply(doc, 'back to chat', 'chat ok', (u) => { currentUrl = u; });
+
+    const onModelDetected = vi.fn();
+    const res = new GeminiAdapter(doc, () => currentUrl).sendAndStream('back to chat', {
+      route: {
+        id: null,
+        accountIndex: 0,
+        newChatMode: 'chat',
+        switchModel: 'helium',
+        thinkingLevel: 'high',
+        thinkingLevelExplicit: false
+      },
+      newChat: true,
+      signal: new AbortController().signal,
+      onModelDetected,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res).toBe('chat ok');
+    expect(fx.toggleClicks).toEqual(['chat']);
+    expect(fx.chatBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(fx.taskBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(fx.modelBtnClicks).not.toHaveBeenCalled();
+    expect(onModelDetected).toHaveBeenCalledWith('氦 高');
+  });
+
+  it('fails clearly when thinking_level is explicitly requested in task mode and submenu lacks it', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const fx = buildNewChatModeFixture(doc, 'chat', '氦', '高', { withThinkingTrigger: false });
+    let currentUrl = 'https://gemini.google.com/app';
+    const sendClick = wireSubmitReply(doc, 'explicit level', 'should not send', (u) => { currentUrl = u; });
+
+    const res = new GeminiAdapter(doc, () => currentUrl).sendAndStream('explicit level', {
+      route: {
+        id: null,
+        accountIndex: 0,
+        newChatMode: 'task',
+        switchModel: 'helium',
+        thinkingLevel: 'high',
+        thinkingLevelExplicit: true
+      },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+
+    const check = expect(res).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({ reason: 'thinking_level_trigger_missing' })
+    });
+    await vi.advanceTimersByTimeAsync(4500);
+    await check;
+    expect(fx.taskBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(fx.escapeEvents).toHaveBeenCalled();
+    expect(sendClick).not.toHaveBeenCalled();
+  });
+
+  it('fails before sending when task toggle is missing, while chat mode stays compatible without toggle', async () => {
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc1.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    const sendClick1 = wireSubmitReply(doc1, 'task no toggle', 'nope', () => undefined);
+
+    const res1 = new GeminiAdapter(doc1, () => 'https://gemini.google.com/app').sendAndStream('task no toggle', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await expect(res1).rejects.toMatchObject({
+      code: 'NEW_CHAT_MODE_UNSUPPORTED',
+      diagnostics: expect.objectContaining({ reason: 'new_chat_mode_toggle_missing' })
+    });
+    expect(sendClick1).not.toHaveBeenCalled();
+
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    let url2 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc2, 'chat no toggle', 'chat fine', (u) => { url2 = u; });
+
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('chat no toggle', {
+      route: { id: null, accountIndex: 0, newChatMode: 'chat' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res2).toBe('chat fine');
+  });
+
+  it('fails with NEW_CHAT_MODE_SWITCH_FAILED when click does not flip aria-pressed', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelectorAll('user-query, model-response').forEach(n => n.remove());
+    buildNewChatModeFixture(doc, 'chat', '氦', '高', { ignoreClick: true });
+    const sendClick = wireSubmitReply(doc, 'stuck toggle', 'nope', () => undefined);
+
+    const res = new GeminiAdapter(doc, () => 'https://gemini.google.com/app').sendAndStream('stuck toggle', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check = expect(res).rejects.toMatchObject({
+      code: 'NEW_CHAT_MODE_SWITCH_FAILED',
+      diagnostics: expect.objectContaining({ reason: 'new_chat_mode_confirm_timeout' })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check;
+    expect(sendClick).not.toHaveBeenCalled();
+  });
+});
