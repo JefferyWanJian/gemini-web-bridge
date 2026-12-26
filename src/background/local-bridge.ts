@@ -1,3 +1,12 @@
+declare const __GWB_REVISION__: string | undefined;
+
+function getBuildRevision(): string {
+  if (typeof __GWB_REVISION__ === 'string' && /^(?:[a-f0-9]{7,40}|dev)$/i.test(__GWB_REVISION__)) {
+    return __GWB_REVISION__.toLowerCase();
+  }
+  return 'dev';
+}
+
 import {
   DaemonToExtensionMessage,
   ExtensionToDaemonMessage,
@@ -252,7 +261,8 @@ export class LocalBridgeClient {
           fixedNewChatTaskMode: true,
           supportsFileUpload: true,
           orphanDraftAutoClear: true,
-          extensionVersion: version
+          extensionVersion: version,
+          extensionRevision: getBuildRevision()
         });
         this.sendStatusReport();
       });

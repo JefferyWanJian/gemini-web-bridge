@@ -60,6 +60,7 @@ export type ExtensionToDaemonMessage =
       supportsFileUpload?: boolean;
       orphanDraftAutoClear?: boolean;
       extensionVersion: string;
+      extensionRevision?: string;
     }
   | {
       type: 'TASK_ACCEPTED';

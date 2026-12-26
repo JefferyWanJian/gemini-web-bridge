@@ -1,9 +1,26 @@
+import { execSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(process.cwd());
 const distDir = resolve(root, 'dist');
+
+function resolveBuildRevision() {
+  try {
+    const rev = execSync('git rev-parse --short=12 HEAD', {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+      .toString('utf8')
+      .trim();
+    return /^[a-f0-9]{7,40}$/i.test(rev) ? rev.toLowerCase() : 'dev';
+  } catch {
+    return 'dev';
+  }
+}
+
+const buildRevision = resolveBuildRevision();
 
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(distDir, { recursive: true });
@@ -23,6 +40,9 @@ for (const entry of entries) {
     format: entry.format,
     target: ['chrome120'],
     platform: 'browser',
+    define: {
+      __GWB_REVISION__: JSON.stringify(buildRevision)
+    },
     sourcemap: false,
     minify: false
   });

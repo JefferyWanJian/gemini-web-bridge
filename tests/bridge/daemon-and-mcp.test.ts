@@ -1203,6 +1203,13 @@ it('validates new_chat_mode, gates task mode on fixedNewChatTaskMode, and relaxe
         triggerAriaExpanded: false,
         triggerHasControls: true,
         visibleMenuCount: 1,
+        hoverSent: true,
+        clickFallbackSent: true,
+        recoveryHoverSent: true,
+        recoveryClickSent: false,
+        triggerClickCount: 1,
+        triggerTag: 'gem-menu-item',
+        triggerMatchSource: 'byValue',
         prompt: 'must-be-dropped',
         token: 'must-be-dropped',
         cookie: 'must-be-dropped'
@@ -1216,8 +1223,45 @@ it('validates new_chat_mode, gates task mode on fixedNewChatTaskMode, and relaxe
       triggerRevealed: true,
       triggerAriaExpanded: false,
       triggerHasControls: true,
-      visibleMenuCount: 1
+      visibleMenuCount: 1,
+      hoverSent: true,
+      clickFallbackSent: true,
+      recoveryHoverSent: true,
+      recoveryClickSent: false,
+      triggerClickCount: 1,
+      triggerTag: 'gem-menu-item',
+      triggerMatchSource: 'byValue'
     });
+    // Reject invalid triggerTag / triggerMatchSource values
+    expect(
+      daemonMod.sanitizeDiagnosticsForLog({
+        triggerTag: 'div onclick=alert(1)',
+        triggerMatchSource: 'secret_value'
+      })
+    ).toBeUndefined();
+
+    // extensionRevision is sanitized and exposed on both /health and /v1/bridge/status
+    makeWs({
+      fixedModelSwitch: true,
+      fixedNewChatModelSwitch: true,
+      fixedNewChatTaskMode: true,
+      extensionVersion: '1.2.3',
+      extensionRevision: 'E3A4B39AB89E'
+    });
+    const revStatus = await readJson(await status());
+    const revHealth = await readJson(await health());
+    expect(revStatus.extensionVersion).toBe('1.2.3');
+    expect(revStatus.extensionRevision).toBe('e3a4b39ab89e');
+    expect(revHealth.extensionVersion).toBe('1.2.3');
+    expect(revHealth.extensionRevision).toBe('e3a4b39ab89e');
+
+    makeWs({
+      fixedModelSwitch: true,
+      extensionVersion: '1.2.3',
+      extensionRevision: 'not-a-valid-rev-or-secret-token'
+    });
+    expect((await readJson(await status())).extensionRevision).toBeNull();
+    expect((await readJson(await health())).extensionRevision).toBeNull();
   } finally {
     rmSync(configDir, { recursive: true, force: true });
   }

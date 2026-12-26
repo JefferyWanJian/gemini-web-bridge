@@ -314,6 +314,13 @@ const SAFE_DIAGNOSTIC_KEYS = new Set([
   'triggerAriaExpanded',
   'triggerHasControls',
   'visibleMenuCount',
+  'hoverSent',
+  'clickFallbackSent',
+  'recoveryHoverSent',
+  'recoveryClickSent',
+  'triggerClickCount',
+  'triggerTag',
+  'triggerMatchSource',
   'menuItemCount',
   'menuItemDisabled',
   'selected',
@@ -345,6 +352,14 @@ const VALID_MEDIA_MATCH_SOURCES = new Set([
   'none'
 ]);
 const AUTH_FAIL_LOG_WINDOW_MS = 15_000;
+
+const VALID_TRIGGER_MATCH_SOURCES = new Set(['byValue', 'byLabel']);
+
+function sanitizeExtensionRevision(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^(?:[a-f0-9]{7,40}|dev)$/i.test(trimmed) ? trimmed.toLowerCase() : null;
+}
 
 function sanitizeCompletionGate(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -449,6 +464,10 @@ export function sanitizeDiagnosticsForLog(raw) {
         if (VALID_MEDIA_MATCH_SOURCES.has(val)) out[key] = val;
       } else if (key === 'videoState') {
         if (VALID_VIDEO_STATES.has(val)) out[key] = val;
+      } else if (key === 'triggerMatchSource') {
+        if (VALID_TRIGGER_MATCH_SOURCES.has(val)) out[key] = val;
+      } else if (key === 'triggerTag') {
+        if (/^[a-z][a-z0-9-]{0,31}$/i.test(val)) out[key] = val.toLowerCase();
       } else if (key === 'rawPrimary' || key === 'modelAriaLabel') {
         const scrubbed = val
           .replace(/(?:https?|blob|data):[^\s)]+/gi, '[redacted_url]')
@@ -761,6 +780,7 @@ export function createBridgeDaemon(options = {}) {
 
   let extensionWs = null;
   let extensionVersion = null;
+  let extensionRevision = null;
   let extensionQueueState = { activeTaskId: null, queueLength: 0 };
   let extensionLastSeenAt = null;
   let extensionLastPongAt = null;
@@ -1467,6 +1487,7 @@ export function createBridgeDaemon(options = {}) {
     socketCloseReasons.delete(ws);
     extensionWs = null;
     extensionStale = false;
+    extensionRevision = null;
     supportsNewChatTaskMode = false;
     supportsOrphanDraftAutoClear = false;
     const info =
@@ -1987,6 +2008,7 @@ export function createBridgeDaemon(options = {}) {
         supportsFileUpload = msg.supportsFileUpload === true;
         supportsOrphanDraftAutoClear = msg.orphanDraftAutoClear === true;
         extensionVersion = typeof msg.extensionVersion === 'string' ? msg.extensionVersion : 'unknown';
+        extensionRevision = sanitizeExtensionRevision(msg.extensionRevision);
         extensionWs?.sendJson({ type: 'HELLO_ACK', serverVersion: SERVER_VERSION });
         return;
 
@@ -2356,6 +2378,7 @@ export function createBridgeDaemon(options = {}) {
       extensionHealthy: healthy,
       extensionStale: transportOpen && !healthy,
       extensionVersion,
+      extensionRevision,
       fixedConversations: routingReady && isExtensionHealthy(),
       fixedModelSwitch: supportsModelSwitch && isExtensionHealthy(),
       fixedNewChatModelSwitch: supportsNewChatModelSwitch && isExtensionHealthy(),
@@ -2523,6 +2546,7 @@ export function createBridgeDaemon(options = {}) {
         extensionHealthy: isExtensionHealthy(now),
         extensionStale: isExtensionTransportOpen() && !isExtensionHealthy(now),
         extensionVersion,
+        extensionRevision,
         fixedNewChatTaskMode: supportsNewChatTaskMode && isExtensionHealthy(now),
         extensionLastError: extensionLastError?.code ?? null,
         activeAttention: eventBus.getActiveAttention(),
@@ -3391,6 +3415,7 @@ export function createBridgeDaemon(options = {}) {
     supportsModelSwitch = false;
     supportsNewChatModelSwitch = false;
     supportsNewChatTaskMode = false;
+    extensionRevision = null;
     supportsFileUpload = false;
     supportsOrphanDraftAutoClear = false;
     extensionWs = ws;

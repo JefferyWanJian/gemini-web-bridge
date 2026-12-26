@@ -1539,8 +1539,8 @@ describe('model selection in a verified conversation', () => {
       throttleMs: 20,
       completionStableMs: 80
     });
-    // Let switch complete (including hover-wait before click fallback), then drift thinking level before submit click
-    await vi.advanceTimersByTimeAsync(700);
+    // Let switch complete (including 600ms hover-wait before click fallback), then drift thinking level before submit click
+    await vi.advanceTimersByTimeAsync(1000);
     fx.setState('氦', '低');
     const check = expect(res).rejects.toMatchObject({
       code: 'MODEL_SWITCH_FAILED',
@@ -2741,10 +2741,12 @@ describe('new-chat chat/task mode switching', () => {
       throttleMs: 20,
       completionStableMs: 80
     });
-    await expect(res1).rejects.toMatchObject({
+    const check1 = expect(res1).rejects.toMatchObject({
       code: 'NEW_CHAT_MODE_UNSUPPORTED',
       diagnostics: expect.objectContaining({ reason: 'new_chat_mode_toggle_missing' })
     });
+    await vi.advanceTimersByTimeAsync(3500);
+    await check1;
     expect(sendClick1).not.toHaveBeenCalled();
 
     const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
@@ -3487,12 +3489,12 @@ describe('new-chat chat/task mode switching', () => {
       throttleMs: 20,
       completionStableMs: 80
     });
-    await vi.advanceTimersByTimeAsync(1800);
+    await vi.advanceTimersByTimeAsync(2200);
     expect(await res2).toBe('rh ok');
     expect(fx2.events).toEqual(expectedHover);
     expect(fx2.getTriggerClicks()).toBe(0);
 
-    // 3. Stuck aria-expanded="true" where hover fails -> waits 250ms + 250ms, performs 1 recovery click (capped)
+    // 3. Stuck aria-expanded="true" where hover fails -> waits 600ms + 600ms, performs 1 recovery click (capped)
     const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
     const fx3 = buildLiveThinkingFixture(doc3, { initialExpanded: true, openOn: 'recovery-click' });
     let url3 = 'https://gemini.google.com/app';
@@ -3506,7 +3508,7 @@ describe('new-chat chat/task mode switching', () => {
       throttleMs: 20,
       completionStableMs: 80
     });
-    await vi.advanceTimersByTimeAsync(2200);
+    await vi.advanceTimersByTimeAsync(2800);
     expect(await res3).toBe('rc ok');
     expect(fx3.getTriggerClicks()).toBe(1);
 
@@ -3528,6 +3530,13 @@ describe('new-chat chat/task mode switching', () => {
       diagnostics: expect.objectContaining({
         reason: 'thinking_level_menu_timeout',
         triggerRevealed: true,
+        hoverSent: false,
+        clickFallbackSent: false,
+        recoveryHoverSent: true,
+        recoveryClickSent: true,
+        triggerClickCount: 1,
+        triggerTag: 'gem-menu-item',
+        triggerMatchSource: 'byValue',
         triggerAriaExpanded: true,
         triggerHasControls: false,
         visibleMenuCount: 1
@@ -3537,6 +3546,171 @@ describe('new-chat chat/task mode switching', () => {
     await check4;
     expect(fx4.events).toEqual([...expectedHover, 'click']);
     expect(fx4.getTriggerClicks()).toBe(1);
+    expect(sendClick4).not.toHaveBeenCalled();
+  });
+
+  it('polls for cold-hydrated task toggle (1200ms), skips toggle stall on chat without toggle, avoids premature click at 350ms hover, and caps total trigger clicks at 1', async () => {
+    // 1. Task mode toggle hydrates at 1200ms after inputCount=1 -> succeeds cleanly
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc1.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc1, 'cold task', 'cold task ok', (u) => { url1 = u; });
+    setTimeout(() => {
+      buildNewChatModeFixture(doc1, 'chat', '氦', '高');
+    }, 1200);
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('cold task', {
+      route: { id: null, accountIndex: 0, newChatMode: 'task', switchModel: 'neon' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(await res1).toBe('cold task ok');
+
+    // 2. Chat mode waits for modelButton hydration (1000ms) and honors toggle when both appear together
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc2.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    let url2 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc2, 'cold chat', 'cold chat ok', (u) => { url2 = u; });
+    let chatToggleClicks = 0;
+    setTimeout(() => {
+      const fx = buildNewChatModeFixture(doc2, 'task', '氦', '高');
+      fx.chatBtn.addEventListener('click', () => { chatToggleClicks++; });
+    }, 1000);
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('cold chat', {
+      route: { id: null, accountIndex: 0, newChatMode: 'chat' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await res2).toBe('cold chat ok');
+    expect(chatToggleClicks).toBe(1);
+
+    // 3. hoverWaitMs=600ms: submenu opening at 350ms after mouseover succeeds with 0 clicks
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc3.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const btn3 = doc3.createElement('button');
+    btn3.setAttribute('data-test-id', 'bard-mode-menu-button');
+    btn3.setAttribute('aria-expanded', 'false');
+    btn3.setAttribute('aria-controls', 'slow-hover-main');
+    const renderBtn3 = (lvl: string) => {
+      const p = doc3.createElement('span');
+      p.className = 'picker-primary-text';
+      p.textContent = '氦';
+      const s = doc3.createElement('span');
+      s.className = 'picker-secondary-text';
+      s.textContent = lvl;
+      btn3.replaceChildren(p, doc3.createTextNode(' '), s);
+      btn3.setAttribute('aria-label', `打开模式选择器，当前模式为“氦 ${lvl}”`);
+    };
+    renderBtn3('低');
+    doc3.querySelector('input-area-v2')!.append(btn3);
+    const main3 = doc3.createElement('gem-menu');
+    main3.setAttribute('role', 'menu');
+    main3.id = 'slow-hover-main';
+    const trig3 = doc3.createElement('gem-menu-item');
+    trig3.setAttribute('value', 'thinking_level');
+    trig3.setAttribute('role', 'menuitem');
+    trig3.setAttribute('aria-expanded', 'false');
+    trig3.setAttribute('aria-controls', 'slow-hover-sub');
+    trig3.textContent = '思考等级';
+    main3.append(trig3);
+    const sub3 = doc3.createElement('gem-menu');
+    sub3.setAttribute('role', 'menu');
+    sub3.id = 'slow-hover-sub';
+    const high3 = doc3.createElement('gem-menu-item');
+    high3.setAttribute('role', 'menuitemradio');
+    const hl3 = doc3.createElement('span');
+    hl3.className = 'label';
+    hl3.textContent = '高';
+    high3.append(hl3);
+    sub3.append(high3);
+    let clicks3 = 0;
+    btn3.addEventListener('click', () => { btn3.setAttribute('aria-expanded', 'true'); doc3.body.append(main3); });
+    trig3.addEventListener('mouseover', () => {
+      setTimeout(() => { trig3.setAttribute('aria-expanded', 'true'); main3.append(sub3); }, 350);
+    });
+    trig3.addEventListener('click', () => { clicks3++; });
+    high3.addEventListener('click', () => { renderBtn3('高'); sub3.remove(); main3.remove(); btn3.setAttribute('aria-expanded', 'false'); });
+    let url3 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc3, 'hover 350ms', 'hover350 ok', (u) => { url3 = u; });
+    const res3 = new GeminiAdapter(doc3, () => url3).sendAndStream('hover 350ms', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await res3).toBe('hover350 ok');
+    expect(clicks3).toBe(0);
+
+    // 4. First click flips aria-expanded="true" without submenu -> recovery hovers once, NEVER clicks a second time!
+    const doc4 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc4.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const btn4 = doc4.createElement('button');
+    btn4.setAttribute('data-test-id', 'bard-mode-menu-button');
+    btn4.setAttribute('aria-expanded', 'false');
+    btn4.setAttribute('aria-controls', 'cap-click-main');
+    const p4 = doc4.createElement('span');
+    p4.className = 'picker-primary-text';
+    p4.textContent = '氦';
+    const s4 = doc4.createElement('span');
+    s4.className = 'picker-secondary-text';
+    s4.textContent = '低';
+    btn4.append(p4, doc4.createTextNode(' '), s4);
+    doc4.querySelector('input-area-v2')!.append(btn4);
+    const main4 = doc4.createElement('gem-menu');
+    main4.setAttribute('role', 'menu');
+    main4.id = 'cap-click-main';
+    const trig4 = doc4.createElement('gem-menu-item');
+    trig4.setAttribute('value', 'thinking_level');
+    trig4.setAttribute('role', 'menuitem');
+    trig4.setAttribute('aria-expanded', 'false');
+    trig4.textContent = '思考等级';
+    main4.append(trig4);
+    let clicks4 = 0;
+    btn4.addEventListener('click', () => { btn4.setAttribute('aria-expanded', 'true'); doc4.body.append(main4); });
+    trig4.addEventListener('click', () => {
+      clicks4++;
+      trig4.setAttribute('aria-expanded', trig4.getAttribute('aria-expanded') === 'true' ? 'false' : 'true');
+    });
+    const sendClick4 = wireSubmitReply(doc4, 'cap click', 'nope', () => undefined);
+    const res4 = new GeminiAdapter(doc4, () => 'https://gemini.google.com/app').sendAndStream('cap click', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check4 = expect(res4).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'thinking_level_menu_timeout',
+        hoverSent: true,
+        clickFallbackSent: true,
+        recoveryHoverSent: true,
+        recoveryClickSent: false,
+        triggerClickCount: 1,
+        triggerAriaExpanded: true,
+        triggerTag: 'gem-menu-item',
+        triggerMatchSource: 'byValue'
+      })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check4;
+    expect(clicks4).toBe(1);
     expect(sendClick4).not.toHaveBeenCalled();
   });
 });

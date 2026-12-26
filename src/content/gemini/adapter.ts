@@ -653,7 +653,30 @@ export class GeminiAdapter {
       );
 
     verify();
-    const initial = this.findNewChatModeButton(mode);
+    let initial = this.findNewChatModeButton(mode);
+    if (mode === 'task') {
+      const toggleDeadline = Date.now() + 3000;
+      while (
+        (!initial.containerFound || (!initial.ambiguous && !initial.button)) &&
+        Date.now() < toggleDeadline
+      ) {
+        await sleep(100, signal);
+        verify();
+        initial = this.findNewChatModeButton(mode);
+      }
+    } else if (!initial.containerFound && !this.modelButton()) {
+      // Wait for modelButton to hydrate first so toggle-free layouts do not stall 3s on chat mode.
+      const modelBtnDeadline = Date.now() + 3000;
+      while (!this.modelButton() && Date.now() < modelBtnDeadline) {
+        await sleep(100, signal);
+        verify();
+        initial = this.findNewChatModeButton(mode);
+        if (initial.containerFound) break;
+      }
+      if (!initial.containerFound) {
+        initial = this.findNewChatModeButton(mode);
+      }
+    }
     if (!initial.containerFound) {
       if (mode === 'chat') return;
       throw unsupported('new_chat_mode_toggle_missing');
@@ -834,14 +857,15 @@ export class GeminiAdapter {
   private findThinkingLevelTrigger(mainMenu: HTMLElement): {
     trigger: HTMLElement | null;
     ambiguous: boolean;
+    matchSource: 'byValue' | 'byLabel' | null;
   } {
     const scoped = (el: HTMLElement) =>
       isElementVisible(el) && this.belongsDirectlyToMenu(el, mainMenu);
     const byValue = Array.from(
       mainMenu.querySelectorAll<HTMLElement>('gem-menu-item[value="thinking_level"], [role="menuitem"][value="thinking_level"]')
     ).filter(scoped);
-    if (byValue.length > 1) return { trigger: null, ambiguous: true };
-    if (byValue.length === 1) return { trigger: byValue[0]!, ambiguous: false };
+    if (byValue.length > 1) return { trigger: null, ambiguous: true, matchSource: 'byValue' };
+    if (byValue.length === 1) return { trigger: byValue[0]!, ambiguous: false, matchSource: 'byValue' };
 
     const byLabel = Array.from(
       mainMenu.querySelectorAll<HTMLElement>('gem-menu-item, [role="menuitem"]')
@@ -852,8 +876,12 @@ export class GeminiAdapter {
       const text = (labelEl?.textContent ?? this.readCleanElementText(el)).trim();
       return /^(?:思考等级|thinking\s*level)$/i.test(text) || /^(?:思考等级|thinking\s*level)$/i.test(aria);
     });
-    if (byLabel.length > 1) return { trigger: null, ambiguous: true };
-    return { trigger: byLabel[0] ?? null, ambiguous: false };
+    if (byLabel.length > 1) return { trigger: null, ambiguous: true, matchSource: 'byLabel' };
+    return {
+      trigger: byLabel[0] ?? null,
+      ambiguous: false,
+      matchSource: byLabel[0] ? 'byLabel' : null
+    };
   }
 
   private findThinkingLevelSubmenu(trigger: HTMLElement, mainMenu: HTMLElement): HTMLElement | null {
@@ -1395,7 +1423,7 @@ export class GeminiAdapter {
         const menuDeadline = Date.now() + 3000;
         let submenuDeadline = 0;
         let levelConfirmDeadline = 0;
-        const hoverWaitMs = 250;
+        const hoverWaitMs = 600;
         const dispatchHoverReveal = (el: HTMLElement) => {
           if (typeof PointerEvent === 'function') {
             el.dispatchEvent(
@@ -1414,8 +1442,11 @@ export class GeminiAdapter {
         let recoveryHoverSent = false;
         let recoveryHoverSentAt = 0;
         let recoveryClickSent = false;
+        let triggerClickCount = 0;
         let lastTriggerExpanded: boolean | null = null;
         let lastTriggerHasControls: boolean | null = null;
+        let lastTriggerTag: string | null = null;
+        let lastTriggerMatchSource: 'byValue' | 'byLabel' | null = null;
         let submenuSeen = false;
         let levelSelected = false;
         while (
@@ -1454,6 +1485,8 @@ export class GeminiAdapter {
           lastTriggerHasControls = Boolean(
             trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns')
           );
+          lastTriggerTag = trigger.tagName.toLowerCase();
+          lastTriggerMatchSource = triggerHit.matchSource;
           if (!isButtonEnabled(trigger)) {
             throw unsupported('thinking_level_trigger_disabled', { menuFound: true });
           }
@@ -1465,13 +1498,18 @@ export class GeminiAdapter {
                 dispatchHoverReveal(trigger);
                 hoverSent = true;
                 hoverSentAt = Date.now();
-              } else if (!clickFallbackSent && Date.now() - hoverSentAt >= hoverWaitMs) {
+              } else if (
+                !clickFallbackSent &&
+                triggerClickCount === 0 &&
+                Date.now() - hoverSentAt >= hoverWaitMs
+              ) {
                 reliableClick(trigger);
                 clickFallbackSent = true;
+                triggerClickCount += 1;
               }
             } else {
               // Recovery for aria-expanded="true" without a mounted submenu:
-              // wait 250ms first, then run at most one hover sequence and one click fallback.
+              // wait hoverWaitMs first, run at most one hover sequence, and only click if never clicked before.
               if (expandedMissingAt === 0) {
                 expandedMissingAt = Date.now();
               } else if (!recoveryHoverSent && Date.now() - expandedMissingAt >= hoverWaitMs) {
@@ -1481,10 +1519,12 @@ export class GeminiAdapter {
               } else if (
                 recoveryHoverSent &&
                 !recoveryClickSent &&
+                triggerClickCount === 0 &&
                 Date.now() - recoveryHoverSentAt >= hoverWaitMs
               ) {
                 reliableClick(trigger);
                 recoveryClickSent = true;
+                triggerClickCount += 1;
               }
             }
             continue;
@@ -1523,8 +1563,15 @@ export class GeminiAdapter {
             menuFound: mainMenuSeen,
             menuAlreadyOpen: alreadyOpen,
             triggerRevealed: hoverSent || clickFallbackSent || recoveryHoverSent || recoveryClickSent,
+            hoverSent,
+            clickFallbackSent,
+            recoveryHoverSent,
+            recoveryClickSent,
+            triggerClickCount,
             triggerAriaExpanded: lastTriggerExpanded,
             triggerHasControls: lastTriggerHasControls,
+            ...(lastTriggerTag ? { triggerTag: lastTriggerTag } : {}),
+            ...(lastTriggerMatchSource ? { triggerMatchSource: lastTriggerMatchSource } : {}),
             visibleMenuCount: this.getVisibleModeMenus().length
           });
         }
