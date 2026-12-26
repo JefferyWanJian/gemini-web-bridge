@@ -901,7 +901,39 @@ export class GeminiAdapter {
       isElementVisible(candidate) &&
       this.isThinkingLevelMenu(candidate)
     );
-    return externalMenus.length === 1 ? externalMenus[0]! : null;
+    if (externalMenus.length === 1) return externalMenus[0]!;
+    // Path 4: compact/mobile inline expandable accordion inside trigger (e.g., 520x760 popup).
+    if (
+      trigger.getAttribute('aria-expanded') === 'true' ||
+      trigger.classList.contains('expandable')
+    ) {
+      const inlineRadios = Array.from(
+        trigger.querySelectorAll<HTMLElement>('[role="menuitemradio"]')
+      ).filter(
+        item =>
+          item !== trigger &&
+          isElementVisible(item) &&
+          this.belongsDirectlyToMenu(item, trigger)
+      );
+      if (inlineRadios.length > 0) {
+        const hasModelItem = inlineRadios.some(
+          item =>
+            Boolean(item.getAttribute('data-mode-id')) ||
+            this.matchesModel(item, 'helium', true) ||
+            this.matchesModel(item, 'neon', true)
+        );
+        const hasThinkingItem = inlineRadios.some(
+          item =>
+            this.matchesThinkingLevelItem(item, 'low') ||
+            this.matchesThinkingLevelItem(item, 'medium') ||
+            this.matchesThinkingLevelItem(item, 'high')
+        );
+        if (!hasModelItem && hasThinkingItem) {
+          return trigger;
+        }
+      }
+    }
+    return null;
   }
 
   private getVisibleModeMenus(): HTMLElement[] {
@@ -1493,7 +1525,32 @@ export class GeminiAdapter {
 
           const submenu = this.findThinkingLevelSubmenu(trigger, mainMenu);
           if (!submenu) {
-            if (!lastTriggerExpanded) {
+            const isAccordion =
+              trigger.getAttribute('aria-haspopup') === 'false' ||
+              trigger.classList.contains('expandable');
+            if (isAccordion) {
+              if (!lastTriggerExpanded) {
+                if (!clickFallbackSent && triggerClickCount === 0) {
+                  reliableClick(trigger);
+                  clickFallbackSent = true;
+                  triggerClickCount += 1;
+                }
+              } else {
+                // Accordion reports aria-expanded="true" without inline items yet:
+                // wait hoverWaitMs first and allow at most one click if never clicked before.
+                if (expandedMissingAt === 0) {
+                  expandedMissingAt = Date.now();
+                } else if (
+                  !recoveryClickSent &&
+                  triggerClickCount === 0 &&
+                  Date.now() - expandedMissingAt >= hoverWaitMs
+                ) {
+                  reliableClick(trigger);
+                  recoveryClickSent = true;
+                  triggerClickCount += 1;
+                }
+              }
+            } else if (!lastTriggerExpanded) {
               if (!hoverSent) {
                 dispatchHoverReveal(trigger);
                 hoverSent = true;

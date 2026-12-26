@@ -3713,4 +3713,193 @@ describe('new-chat chat/task mode switching', () => {
     expect(clicks4).toBe(1);
     expect(sendClick4).not.toHaveBeenCalled();
   });
+
+  it('supports compact 520x760 inline thinking_level accordion (0-wait 1-click, 0-click when pre-expanded, 1-click cap on missing items, and Gemini Helium label parsing)', async () => {
+    const buildAccordionFixture = (
+      doc: Document,
+      opts: { initialExpanded?: boolean; expandOnClick?: boolean; initialLevel?: '低' | '中' | '高' }
+    ) => {
+      doc.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+      let currentLevel = opts.initialLevel ?? '低';
+
+      // Compact-width top-bar button without data-test-id, inside bard-mode-switcher.
+      const switcher = doc.createElement('bard-mode-switcher');
+      const btn = doc.createElement('button');
+      btn.setAttribute('aria-haspopup', 'true');
+      btn.setAttribute('aria-expanded', 'false');
+      const renderBtn = () => {
+        const p = doc.createElement('span');
+        p.className = 'picker-primary-text';
+        p.textContent = 'Gemini Helium';
+        const s = doc.createElement('span');
+        s.className = 'picker-secondary-text';
+        s.textContent = currentLevel;
+        btn.replaceChildren(p, doc.createTextNode(' '), s);
+        btn.setAttribute('aria-label', `打开模式选择器，当前模式为“Gemini Helium”`);
+      };
+      renderBtn();
+      switcher.append(btn);
+      doc.querySelector('input-area-v2')!.append(switcher);
+
+      const mainMenu = doc.createElement('gem-menu');
+      mainMenu.setAttribute('role', 'menu');
+      // Sibling model items inside mainMenu must NEVER be matched as thinking_level items.
+      const modelHelium = doc.createElement('gem-menu-item');
+      modelHelium.setAttribute('role', 'menuitemradio');
+      modelHelium.setAttribute('data-mode-id', '56fdd199312815e2');
+      modelHelium.textContent = '日常帮助 氦';
+      const modelNeon = doc.createElement('gem-menu-item');
+      modelNeon.setAttribute('role', 'menuitemradio');
+      modelNeon.setAttribute('data-mode-id', 'e6fa609c3fa255c0');
+      modelNeon.textContent = '更深入的分析 Neon';
+
+      const trigger = doc.createElement('gem-menu-item');
+      trigger.setAttribute('value', 'thinking_level');
+      trigger.className = 'expandable ng-star-inserted';
+      trigger.setAttribute('role', 'menuitem');
+      trigger.setAttribute('aria-haspopup', 'false');
+      trigger.setAttribute('aria-expanded', opts.initialExpanded ? 'true' : 'false');
+      const trigLabel = doc.createElement('span');
+      trigLabel.className = 'label';
+      trigLabel.textContent = '思考等级';
+      trigger.append(trigLabel);
+
+      let triggerClicks = 0;
+      let hoverEvents = 0;
+      const mountInlineOptions = () => {
+        for (const [lvl, sub] of [['低', '快速、高效'], ['中', '深度适中'], ['高', '超级详尽']] as const) {
+          const item = doc.createElement('gem-menu-item');
+          item.setAttribute('role', 'menuitemradio');
+          item.setAttribute('aria-haspopup', 'false');
+          item.textContent = `${lvl} ${sub}`;
+          item.addEventListener('click', (e) => {
+            e.stopPropagation();
+            currentLevel = lvl;
+            renderBtn();
+            mainMenu.remove();
+            btn.setAttribute('aria-expanded', 'false');
+          });
+          trigger.append(item);
+        }
+      };
+      if (opts.initialExpanded && opts.expandOnClick !== false) {
+        mountInlineOptions();
+      }
+      mainMenu.append(modelHelium, modelNeon, trigger);
+
+      btn.addEventListener('click', () => {
+        btn.setAttribute('aria-expanded', 'true');
+        doc.body.append(mainMenu);
+      });
+      trigger.addEventListener('mouseover', () => { hoverEvents++; });
+      trigger.addEventListener('click', () => {
+        triggerClicks++;
+        const nextExpanded = trigger.getAttribute('aria-expanded') !== 'true';
+        trigger.setAttribute('aria-expanded', String(nextExpanded));
+        if (opts.expandOnClick !== false && nextExpanded) {
+          mountInlineOptions();
+        }
+      });
+      doc.addEventListener('keydown', (e) => {
+        if ((e as KeyboardEvent).key === 'Escape') {
+          mainMenu.remove();
+          btn.setAttribute('aria-expanded', 'false');
+        }
+      });
+      return { btn, getTriggerClicks: () => triggerClicks, getHoverEvents: () => hoverEvents };
+    };
+
+    // (a) Collapsed inline accordion: skips 600ms hover wait, clicks once, selects high from inline children
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx1 = buildAccordionFixture(doc1, { initialExpanded: false, expandOnClick: true });
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc1, 'accordion high', 'acc high ok', (u) => { url1 = u; });
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('accordion high', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res1).toBe('acc high ok');
+    expect(fx1.getHoverEvents()).toBe(0);
+    expect(fx1.getTriggerClicks()).toBe(1);
+
+    // (b) Already-expanded inline accordion with visible items: 0 clicks (never closes it!)
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx2 = buildAccordionFixture(doc2, { initialExpanded: true, expandOnClick: true });
+    let url2 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc2, 'accordion preopen', 'acc preopen ok', (u) => { url2 = u; });
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('accordion preopen', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'medium' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res2).toBe('acc preopen ok');
+    expect(fx2.getHoverEvents()).toBe(0);
+    expect(fx2.getTriggerClicks()).toBe(0);
+
+    // (c) Click flips aria-expanded="true" with no inline children -> timeout with triggerClickCount=1 (never toggles closed)
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx3 = buildAccordionFixture(doc3, { initialExpanded: false, expandOnClick: false });
+    const sendClick3 = wireSubmitReply(doc3, 'accordion stuck', 'nope', () => undefined);
+    const res3 = new GeminiAdapter(doc3, () => 'https://gemini.google.com/app').sendAndStream('accordion stuck', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check3 = expect(res3).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'thinking_level_menu_timeout',
+        hoverSent: false,
+        clickFallbackSent: true,
+        triggerClickCount: 1,
+        triggerAriaExpanded: true,
+        triggerHasControls: false,
+        triggerTag: 'gem-menu-item',
+        triggerMatchSource: 'byValue',
+        visibleMenuCount: 1
+      })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check3;
+    expect(fx3.getHoverEvents()).toBe(0);
+    expect(fx3.getTriggerClicks()).toBe(1);
+    expect(sendClick3).not.toHaveBeenCalled();
+
+    // Verify compact top-bar aria-label "打开模式选择器，当前模式为“Gemini Helium”" parses as helium with 0 clicks
+    const doc4 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc4.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+    const btn4 = doc4.createElement('button');
+    btn4.setAttribute('aria-label', '打开模式选择器，当前模式为“Gemini Helium”');
+    const sw4 = doc4.createElement('bard-mode-switcher');
+    sw4.append(btn4);
+    doc4.querySelector('input-area-v2')!.append(sw4);
+    let url4 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc4, 'compact label', 'compact ok', (u) => { url4 = u; });
+    const res4 = new GeminiAdapter(doc4, () => url4).sendAndStream('compact label', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res4).toBe('compact ok');
+  });
 });
