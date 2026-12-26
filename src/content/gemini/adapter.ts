@@ -2579,6 +2579,20 @@ export class GeminiAdapter {
     const stableMs = opts.completionStableMs ?? LIMITS.COMPLETION_STABLE_MS;
     const throttleMs = opts.throttleMs ?? LIMITS.OBSERVER_THROTTLE_MS;
     const pageResponseTimeoutMs = opts.pageResponseTimeoutMs ?? LIMITS.PAGE_RESPONSE_TIMEOUT_MS;
+    const hasExplicitTaskTimeout =
+      typeof opts.taskTimeoutMs === 'number' &&
+      Number.isFinite(opts.taskTimeoutMs) &&
+      opts.taskTimeoutMs > 0;
+    const effectiveTaskTimeoutMs = hasExplicitTaskTimeout
+      ? opts.taskTimeoutMs!
+      : LIMITS.STANDARD_TIMEOUT_MS;
+    const conversationIdExtendedCapMs =
+      opts.pageResponseTimeoutMs !== undefined && !hasExplicitTaskTimeout
+        ? pageResponseTimeoutMs
+        : Math.min(
+            60_000,
+            Math.max(pageResponseTimeoutMs, effectiveTaskTimeoutMs - 10_000)
+          );
     const attachmentTimeoutMs =
       opts.attachmentTimeoutMs ?? LIMITS.ATTACHMENT_EXTRACTION_TIMEOUT_MS;
 
@@ -2724,8 +2738,19 @@ export class GeminiAdapter {
           return;
         }
 
-        if (route && !actual && now - submittedAt < pageResponseTimeoutMs) return;
         if (route && !actual) {
+          const authState = detectAuthAndErrorState(this.doc, this.getUrl());
+          const hasStopButton = this.isStopButtonVisible();
+          const userQueryCount = this.doc.querySelectorAll('user-query').length;
+          const isAlivePendingId =
+            !route.id &&
+            authState !== 'UNAUTHENTICATED' &&
+            authState !== 'BLOCKED' &&
+            (hasStopButton || userQueryCount >= 1);
+          const conversationIdTimeoutMs = isAlivePendingId
+            ? conversationIdExtendedCapMs
+            : pageResponseTimeoutMs;
+          if (now - submittedAt < conversationIdTimeoutMs) return;
           cleanup();
           reject(
             new GeminiAdapterError(
@@ -2734,7 +2759,9 @@ export class GeminiAdapter {
               {
                 ...this.inspectRouteState(route, 'post_submit').diagnostics,
                 reason: 'conversation_id_timeout',
-                elapsedMs: now - submittedAt
+                elapsedMs: now - submittedAt,
+                conversationIdTimeoutMs,
+                conversationIdExtended: isAlivePendingId
               },
               'post_submit'
             )

@@ -756,6 +756,189 @@ describe('fixed Gemini page identity', () => {
     await check;
     expect(opts.onConversation).not.toHaveBeenCalled();
   });
+
+  it('extends conversation_id wait past 20s when fresh route is visibly alive and binds once URL transitions', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    let url = base;
+    const prompt = '延迟绑定对话 ID 测试';
+    const adapter = new GeminiAdapter(doc, () => url);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const line = doc.createElement('p');
+      line.className = 'query-text-line';
+      line.textContent = prompt;
+      queryText.append(line);
+      turn.append(queryText);
+      scroller.append(turn);
+
+      const stopBtn = doc.createElement('button');
+      stopBtn.className = 'stop-button';
+      stopBtn.setAttribute('aria-label', 'Stop response');
+      stopBtn.textContent = 'Stop';
+      doc.querySelector('input-area-v2')!.append(stopBtn);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    const opts = options();
+    const result = adapter.sendAndStream(prompt, {
+      ...opts,
+      throttleMs: 500,
+      taskTimeoutMs: 60_000,
+      route: { id: null, accountIndex: 0 }
+    });
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(opts.onConversation).not.toHaveBeenCalled();
+
+    url = base + '/' + id;
+    await vi.advanceTimersByTimeAsync(600);
+    expect(opts.onConversation).toHaveBeenCalledWith(id);
+
+    const response = doc.createElement('model-response');
+    const content = doc.createElement('message-content');
+    content.textContent = 'delayed id ok';
+    response.append(content, doc.createElement('message-actions'));
+    scroller.append(response);
+    doc.querySelector('.stop-button')?.remove();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toBe('delayed id ok');
+  });
+
+  it('keeps 20s conversation_id_timeout when fresh route shows neither stop button nor user-query', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const adapter = new GeminiAdapter(doc, () => base);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    const opts = options();
+    const result = adapter.sendAndStream('无响应新对话测试', {
+      ...opts,
+      throttleMs: 500,
+      taskTimeoutMs: 60_000,
+      route: { id: null, accountIndex: 0 }
+    });
+
+    const check = expect(result).rejects.toMatchObject({
+      code: 'POST_SUBMIT_VERIFY_FAILED',
+      diagnostics: expect.objectContaining({
+        stage: 'post_submit',
+        reason: 'conversation_id_timeout',
+        hasStopButton: false,
+        userQueryCount: 0,
+        conversationIdTimeoutMs: 20_000,
+        conversationIdExtended: false
+      })
+    });
+    await vi.advanceTimersByTimeAsync(21_000);
+    await check;
+    expect(opts.onConversation).not.toHaveBeenCalled();
+  });
+
+  it('enforces bounded extended cap from taskTimeoutMs when URL never transitions on an alive fresh route', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const prompt = '持续运行但无 URL 切换测试';
+    const adapter = new GeminiAdapter(doc, () => base);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const line = doc.createElement('p');
+      line.className = 'query-text-line';
+      line.textContent = prompt;
+      queryText.append(line);
+      turn.append(queryText);
+      scroller.append(turn);
+
+      const stopBtn = doc.createElement('button');
+      stopBtn.className = 'stop-button';
+      stopBtn.setAttribute('aria-label', 'Stop response');
+      stopBtn.textContent = 'Stop';
+      doc.querySelector('input-area-v2')!.append(stopBtn);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    let settled = false;
+    const opts = options();
+    const result = adapter.sendAndStream(prompt, {
+      ...opts,
+      throttleMs: 500,
+      taskTimeoutMs: 60_000,
+      route: { id: null, accountIndex: 0 }
+    });
+    result.then(() => { settled = true; }, () => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(49_000);
+    expect(settled).toBe(false);
+
+    const check = expect(result).rejects.toMatchObject({
+      code: 'POST_SUBMIT_VERIFY_FAILED',
+      diagnostics: expect.objectContaining({
+        stage: 'post_submit',
+        reason: 'conversation_id_timeout',
+        hasStopButton: true,
+        userQueryCount: 1,
+        conversationIdTimeoutMs: 50_000,
+        conversationIdExtended: true
+      })
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await check;
+    expect(opts.onConversation).not.toHaveBeenCalled();
+  });
+
+  it('caps extended conversation_id wait at 60s hard ceiling for longer tasks', async () => {
+    const doc = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    doc.querySelector('model-response')!.remove();
+    const scroller = doc.querySelector('infinite-scroller')!;
+    const prompt = '长超时上限测试';
+    const adapter = new GeminiAdapter(doc, () => base);
+    doc.querySelector('.send-button')!.addEventListener('click', () => {
+      const turn = doc.createElement('user-query');
+      const queryText = doc.createElement('div');
+      queryText.className = 'query-text';
+      const line = doc.createElement('p');
+      line.className = 'query-text-line';
+      line.textContent = prompt;
+      queryText.append(line);
+      turn.append(queryText);
+      scroller.append(turn);
+      doc.querySelector('.ql-editor')!.textContent = '';
+    });
+
+    let settled = false;
+    const result = adapter.sendAndStream(prompt, {
+      ...options(),
+      throttleMs: 500,
+      taskTimeoutMs: 120_000,
+      route: { id: null, accountIndex: 0 }
+    });
+    result.then(() => { settled = true; }, () => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(settled).toBe(false);
+
+    const check = expect(result).rejects.toMatchObject({
+      code: 'POST_SUBMIT_VERIFY_FAILED',
+      diagnostics: expect.objectContaining({
+        stage: 'post_submit',
+        reason: 'conversation_id_timeout',
+        userQueryCount: 1,
+        conversationIdTimeoutMs: 60_000,
+        conversationIdExtended: true
+      })
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await check;
+  });
 });
 
 describe('model selection in a verified conversation', () => {
