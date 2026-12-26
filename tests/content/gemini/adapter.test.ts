@@ -3346,4 +3346,197 @@ describe('new-chat chat/task mode switching', () => {
     await check3;
     expect(sendClick3).not.toHaveBeenCalled();
   });
+
+  it('opens live nested thinking_level submenu on mouseover (0 clicks) and recovers once from stuck aria-expanded="true"', async () => {
+    const buildLiveThinkingFixture = (
+      doc: Document,
+      opts: {
+        initialExpanded?: boolean;
+        openOn: 'mouseover' | 'recovery-hover' | 'recovery-click' | 'never';
+      }
+    ) => {
+      doc.querySelectorAll('user-query, model-response, bard-mode-switcher, button[data-test-id="bard-mode-menu-button"]').forEach(n => n.remove());
+      const btn = doc.createElement('button');
+      btn.setAttribute('data-test-id', 'bard-mode-menu-button');
+      btn.setAttribute('aria-haspopup', 'true');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-controls', 'ng-menu-a6585-1');
+      const render = (lvl: string) => {
+        const p = doc.createElement('span');
+        p.className = 'picker-primary-text';
+        p.textContent = '氦';
+        const s = doc.createElement('span');
+        s.className = 'picker-secondary-text';
+        s.textContent = lvl;
+        btn.replaceChildren(p, doc.createTextNode(' '), s);
+        btn.setAttribute('aria-label', `打开模式选择器，当前模式为“氦 ${lvl}”`);
+      };
+      render('低');
+      doc.querySelector('input-area-v2')!.append(btn);
+
+      const mainMenu = doc.createElement('gem-menu');
+      mainMenu.setAttribute('role', 'menu');
+      mainMenu.id = 'ng-menu-a6585-1';
+      mainMenu.setAttribute('data-visible', 'true');
+      const trigger = doc.createElement('gem-menu-item');
+      trigger.setAttribute('value', 'thinking_level');
+      trigger.setAttribute('role', 'menuitem');
+      trigger.setAttribute('aria-haspopup', 'true');
+      trigger.setAttribute('aria-expanded', opts.initialExpanded ? 'true' : 'false');
+      trigger.textContent = '思考等级';
+      mainMenu.append(trigger);
+
+      const submenuWrap = doc.createElement('div');
+      submenuWrap.className = 'submenu-container ng-star-inserted';
+      const submenu = doc.createElement('gem-menu');
+      submenu.setAttribute('role', 'menu');
+      submenu.setAttribute('data-visible', 'true');
+      submenu.id = 'ng-menu-a6585-2';
+      for (const [label, sub] of [['低', '快速、高效'], ['中', '深度适中'], ['高', '超级详尽']] as const) {
+        const item = doc.createElement('gem-menu-item');
+        item.setAttribute('role', 'menuitemradio');
+        const l = doc.createElement('span');
+        l.className = 'label';
+        l.textContent = label;
+        const s = doc.createElement('div');
+        s.className = 'sublabel';
+        s.textContent = sub;
+        item.append(l, s);
+        if (label === '高') {
+          item.addEventListener('click', () => {
+            render('高');
+            submenuWrap.remove();
+            mainMenu.remove();
+            btn.setAttribute('aria-expanded', 'false');
+          });
+        }
+        submenu.append(item);
+      }
+      submenuWrap.append(submenu);
+
+      const events: string[] = [];
+      let triggerClicks = 0;
+      const mountSubmenu = () => {
+        trigger.setAttribute('aria-expanded', 'true');
+        trigger.setAttribute('aria-controls', 'ng-menu-a6585-2');
+        mainMenu.append(submenuWrap);
+      };
+      btn.addEventListener('click', () => {
+        btn.setAttribute('aria-expanded', 'true');
+        doc.body.append(mainMenu);
+      });
+      trigger.addEventListener('pointerenter', () => events.push('pointerenter'));
+      trigger.addEventListener('mouseenter', () => events.push('mouseenter'));
+      trigger.addEventListener('mouseover', (e) => {
+        expect(e.bubbles).toBe(true);
+        events.push('mouseover');
+        if (opts.openOn === 'mouseover' || opts.openOn === 'recovery-hover') {
+          mountSubmenu();
+        }
+      });
+      trigger.addEventListener('click', () => {
+        triggerClicks++;
+        events.push('click');
+        if (opts.openOn === 'recovery-click') {
+          mountSubmenu();
+        }
+      });
+      doc.addEventListener('keydown', (e) => {
+        if ((e as KeyboardEvent).key === 'Escape') {
+          submenuWrap.remove();
+          mainMenu.remove();
+          btn.setAttribute('aria-expanded', 'false');
+        }
+      });
+      return { events, getTriggerClicks: () => triggerClicks };
+    };
+
+    // 1. Live structure: ONLY mouseover (bubbles: true) opens nested div.submenu-container > gem-menu (0 clicks)
+    const doc1 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx1 = buildLiveThinkingFixture(doc1, { openOn: 'mouseover' });
+    let url1 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc1, 'mouseover open', 'mo ok', (u) => { url1 = u; });
+    const res1 = new GeminiAdapter(doc1, () => url1).sendAndStream('mouseover open', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await res1).toBe('mo ok');
+    const expectedHover = typeof PointerEvent === 'function'
+      ? ['pointerenter', 'mouseenter', 'mouseover']
+      : ['mouseenter', 'mouseover'];
+    expect(fx1.events).toEqual(expectedHover);
+    expect(fx1.getTriggerClicks()).toBe(0);
+
+    // 2. Stuck aria-expanded="true" with no submenu -> waits 250ms, runs 1 recovery hover (succeeds, 0 clicks)
+    const doc2 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx2 = buildLiveThinkingFixture(doc2, { initialExpanded: true, openOn: 'recovery-hover' });
+    let url2 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc2, 'recover hover', 'rh ok', (u) => { url2 = u; });
+    const res2 = new GeminiAdapter(doc2, () => url2).sendAndStream('recover hover', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(1800);
+    expect(await res2).toBe('rh ok');
+    expect(fx2.events).toEqual(expectedHover);
+    expect(fx2.getTriggerClicks()).toBe(0);
+
+    // 3. Stuck aria-expanded="true" where hover fails -> waits 250ms + 250ms, performs 1 recovery click (capped)
+    const doc3 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx3 = buildLiveThinkingFixture(doc3, { initialExpanded: true, openOn: 'recovery-click' });
+    let url3 = 'https://gemini.google.com/app';
+    wireSubmitReply(doc3, 'recover click', 'rc ok', (u) => { url3 = u; });
+    const res3 = new GeminiAdapter(doc3, () => url3).sendAndStream('recover click', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    await vi.advanceTimersByTimeAsync(2200);
+    expect(await res3).toBe('rc ok');
+    expect(fx3.getTriggerClicks()).toBe(1);
+
+    // 4. Stuck aria-expanded="true" that never mounts -> strictly capped at 1 hover sequence + 1 click
+    const doc4 = new DOMParser().parseFromString(geminiHtml, 'text/html');
+    const fx4 = buildLiveThinkingFixture(doc4, { initialExpanded: true, openOn: 'never' });
+    const sendClick4 = wireSubmitReply(doc4, 'never mounts', 'nope', () => undefined);
+    const res4 = new GeminiAdapter(doc4, () => 'https://gemini.google.com/app').sendAndStream('never mounts', {
+      route: { id: null, accountIndex: 0, switchModel: 'helium', thinkingLevel: 'high' },
+      newChat: true,
+      signal: new AbortController().signal,
+      onDelta: vi.fn(),
+      humanDelayRange: [10, 10],
+      throttleMs: 20,
+      completionStableMs: 80
+    });
+    const check4 = expect(res4).rejects.toMatchObject({
+      code: 'MODEL_SWITCH_UNSUPPORTED',
+      diagnostics: expect.objectContaining({
+        reason: 'thinking_level_menu_timeout',
+        triggerRevealed: true,
+        triggerAriaExpanded: true,
+        triggerHasControls: false,
+        visibleMenuCount: 1
+      })
+    });
+    await vi.advanceTimersByTimeAsync(4000);
+    await check4;
+    expect(fx4.events).toEqual([...expectedHover, 'click']);
+    expect(fx4.getTriggerClicks()).toBe(1);
+    expect(sendClick4).not.toHaveBeenCalled();
+  });
 });

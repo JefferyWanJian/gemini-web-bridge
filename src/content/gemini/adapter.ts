@@ -1396,11 +1396,24 @@ export class GeminiAdapter {
         let submenuDeadline = 0;
         let levelConfirmDeadline = 0;
         const hoverWaitMs = 250;
+        const dispatchHoverReveal = (el: HTMLElement) => {
+          if (typeof PointerEvent === 'function') {
+            el.dispatchEvent(
+              new PointerEvent('pointerenter', { bubbles: false, pointerType: 'mouse' })
+            );
+          }
+          el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+        };
         let mainMenuSeen = alreadyOpen;
         let triggerSeen = false;
         let hoverSent = false;
         let hoverSentAt = 0;
         let clickFallbackSent = false;
+        let expandedMissingAt = 0;
+        let recoveryHoverSent = false;
+        let recoveryHoverSentAt = 0;
+        let recoveryClickSent = false;
         let lastTriggerExpanded: boolean | null = null;
         let lastTriggerHasControls: boolean | null = null;
         let submenuSeen = false;
@@ -1449,17 +1462,29 @@ export class GeminiAdapter {
           if (!submenu) {
             if (!lastTriggerExpanded) {
               if (!hoverSent) {
-                if (typeof PointerEvent === 'function') {
-                  trigger.dispatchEvent(
-                    new PointerEvent('pointerenter', { bubbles: false, pointerType: 'mouse' })
-                  );
-                }
-                trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                dispatchHoverReveal(trigger);
                 hoverSent = true;
                 hoverSentAt = Date.now();
               } else if (!clickFallbackSent && Date.now() - hoverSentAt >= hoverWaitMs) {
                 reliableClick(trigger);
                 clickFallbackSent = true;
+              }
+            } else {
+              // Recovery for aria-expanded="true" without a mounted submenu:
+              // wait 250ms first, then run at most one hover sequence and one click fallback.
+              if (expandedMissingAt === 0) {
+                expandedMissingAt = Date.now();
+              } else if (!recoveryHoverSent && Date.now() - expandedMissingAt >= hoverWaitMs) {
+                dispatchHoverReveal(trigger);
+                recoveryHoverSent = true;
+                recoveryHoverSentAt = Date.now();
+              } else if (
+                recoveryHoverSent &&
+                !recoveryClickSent &&
+                Date.now() - recoveryHoverSentAt >= hoverWaitMs
+              ) {
+                reliableClick(trigger);
+                recoveryClickSent = true;
               }
             }
             continue;
@@ -1497,7 +1522,7 @@ export class GeminiAdapter {
             selected: false,
             menuFound: mainMenuSeen,
             menuAlreadyOpen: alreadyOpen,
-            triggerRevealed: hoverSent || clickFallbackSent,
+            triggerRevealed: hoverSent || clickFallbackSent || recoveryHoverSent || recoveryClickSent,
             triggerAriaExpanded: lastTriggerExpanded,
             triggerHasControls: lastTriggerHasControls,
             visibleMenuCount: this.getVisibleModeMenus().length
